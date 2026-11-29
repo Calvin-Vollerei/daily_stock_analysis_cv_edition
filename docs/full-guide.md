@@ -334,6 +334,12 @@ daily_stock_analysis/
 | `EMAIL_PASSWORD` | 邮箱授权码（非登录密码） | 可选 |
 | `EMAIL_RECEIVERS` | 收件人邮箱（逗号分隔，留空发给自己） | 可选 |
 | `EMAIL_SENDER_NAME` | 发件人显示名称 | 可选 |
+| `EMAIL_SMTP_HOST` / `EMAIL_SMTP_PORT` | SMTP 服务器/端口覆盖（留空按发件人域名自动识别） | 可选 |
+| `EMAIL_SMTP_LOCAL_ADDRESS` | 绑定本机物理网卡 IPv4 直连 SMTP，绕过系统级 TUN 代理（详见 [notifications.md](notifications.md)） | 可选 |
+| `DAILY_SUMMARY_ENABLED` | 每日投资总结邮件开关（默认 false）：每天 `DAILY_SUMMARY_TIME` 之后发一封总结邮件，复用 `EMAIL_SENDER` / `EMAIL_PASSWORD` / `EMAIL_RECEIVERS`，同一自然日只发一次 | 可选 |
+| `DAILY_SUMMARY_TIME` | 总结邮件发送时间 `HH:MM`（本地时区，默认 `22:00`） | 可选 |
+| `DAILY_SUMMARY_LLM_ENABLED` | 总结邮件是否附带 LLM 后市展望（默认 true；LLM 失败自动降级为规则化文字） | 可选 |
+| `DAILY_SUMMARY_IMAGE_ENABLED` | 总结邮件正文是否用内嵌 PNG（组合概览 / 账户分项 / 持仓 / 资产结构）代替 Markdown 表格（默认 true；无 Pillow 或中文字体时自动降级为 Markdown） | 可选 |
 | `STOCK_GROUP_N` / `EMAIL_GROUP_N` | 邮件分组路由（Issue #268）：`STOCK_GROUP_N` 应为 `STOCK_LIST` 子集，仅影响邮件收件人，不改变分析范围或其他通知渠道 | 可选 |
 | `CUSTOM_WEBHOOK_URLS` | 自定义 Webhook（逗号分隔） | 可选 |
 | `CUSTOM_WEBHOOK_BEARER_TOKEN` | 自定义 Webhook Bearer Token | 可选 |

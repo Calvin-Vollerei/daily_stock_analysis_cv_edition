@@ -297,6 +297,9 @@ class SystemConfigService:
         "EMAIL_SENDER_NAME": ("email_sender_name", "string"),
         "EMAIL_PASSWORD": ("email_password", "string"),
         "EMAIL_RECEIVERS": ("email_receivers", "csv"),
+        "EMAIL_SMTP_HOST": ("email_smtp_host", "string"),
+        "EMAIL_SMTP_PORT": ("email_smtp_port", "int_optional"),
+        "EMAIL_SMTP_LOCAL_ADDRESS": ("email_smtp_local_address", "string"),
         "PUSHOVER_USER_KEY": ("pushover_user_key", "string"),
         "PUSHOVER_API_TOKEN": ("pushover_api_token", "string"),
         "NTFY_URL": ("ntfy_url", "string"),
@@ -2217,6 +2220,9 @@ class SystemConfigService:
             "SCHEDULE_ENABLED",
             "SCHEDULE_TIME",
             "SCHEDULE_TIMES",
+            # The daily summary email rides on the same runtime scheduler loop,
+            # so toggling it must start/stop the loop without a restart.
+            "DAILY_SUMMARY_ENABLED",
         }:
             try:
                 self._runtime_scheduler.reconcile_from_config(
@@ -3178,6 +3184,9 @@ class SystemConfigService:
     def _parse_notification_test_value(self, key: str, value: str, value_type: str) -> Any:
         if value_type == "csv":
             return self._split_csv(value)
+        if value_type == "int_optional":
+            stripped = (value or "").strip()
+            return int(stripped) if stripped.isdigit() else None
         if value_type == "bool":
             return parse_env_bool(value, default=True)
         if value_type == "int":

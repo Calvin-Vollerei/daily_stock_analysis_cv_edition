@@ -1207,6 +1207,17 @@ class Config:
     email_password: Optional[str] = None  # 邮箱密码/授权码
     email_receivers: List[str] = field(default_factory=list)  # 收件人列表（留空则发给自己）
 
+    # 邮件 SMTP 传输覆盖（可选；默认按发件人域名自动识别服务器与端口）
+    email_smtp_host: Optional[str] = None  # 覆盖 SMTP 服务器地址
+    email_smtp_port: Optional[int] = None  # 覆盖 SMTP 端口
+    email_smtp_local_address: Optional[str] = None  # 绑定源地址直连，绕过系统级 TUN 代理
+
+    # 每日投资总结邮件（复用 email_sender/email_password/email_receivers）
+    daily_summary_enabled: bool = False  # 是否每天自动发送总结邮件
+    daily_summary_time: str = "22:00"  # 发送时间 HH:MM（本地时区）
+    daily_summary_llm_enabled: bool = True  # 是否附带 LLM 后市展望（失败时自动降级为规则化文字）
+    daily_summary_image_enabled: bool = True  # 是否把表格渲染成内嵌图片（无 Pillow/中文字体时自动降级为 Markdown）
+
     # Stock-to-email group routing (Issue #268): STOCK_GROUP_N + EMAIL_GROUP_N
     # When configured, each group's report is sent to that group's emails only.
     stock_email_groups: List[Tuple[List[str], List[str]]] = field(default_factory=list)
@@ -2240,6 +2251,17 @@ class Config:
             email_sender_name=os.getenv('EMAIL_SENDER_NAME', 'daily_stock_analysis股票分析助手'),
             email_password=os.getenv('EMAIL_PASSWORD'),
             email_receivers=[r.strip() for r in os.getenv('EMAIL_RECEIVERS', '').split(',') if r.strip()],
+            email_smtp_host=os.getenv('EMAIL_SMTP_HOST') or None,
+            email_smtp_port=(
+                int(os.getenv('EMAIL_SMTP_PORT'))
+                if (os.getenv('EMAIL_SMTP_PORT') or '').strip().isdigit()
+                else None
+            ),
+            email_smtp_local_address=os.getenv('EMAIL_SMTP_LOCAL_ADDRESS') or None,
+            daily_summary_enabled=os.getenv('DAILY_SUMMARY_ENABLED', 'false').lower() == 'true',
+            daily_summary_time=cls._parse_daily_summary_time(os.getenv('DAILY_SUMMARY_TIME')),
+            daily_summary_llm_enabled=os.getenv('DAILY_SUMMARY_LLM_ENABLED', 'true').lower() == 'true',
+    daily_summary_image_enabled=os.getenv('DAILY_SUMMARY_IMAGE_ENABLED', 'true').lower() == 'true',
             stock_email_groups=cls._parse_stock_email_groups(),
             pushover_user_key=os.getenv('PUSHOVER_USER_KEY'),
             pushover_api_token=os.getenv('PUSHOVER_API_TOKEN'),
@@ -3198,6 +3220,19 @@ class Config:
             return file_value
 
         return env_value or "zh"
+
+    @classmethod
+    def _parse_daily_summary_time(cls, value: Optional[str]) -> str:
+        """Parse DAILY_SUMMARY_TIME (single HH:MM), fallback to 22:00 for invalid values."""
+        candidate = (value or "").strip()
+        if re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", candidate):
+            return candidate
+        if candidate:
+            logging.getLogger(__name__).warning(
+                "DAILY_SUMMARY_TIME '%s' invalid, fallback to '22:00' (expected HH:MM)",
+                value,
+            )
+        return "22:00"
 
     @classmethod
     def _parse_report_language(cls, value: Optional[str]) -> str:

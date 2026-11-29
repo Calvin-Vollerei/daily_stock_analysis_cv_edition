@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 > Release notes are generated from merged PRs and archived here by version. For the published notes, see [GitHub Releases](https://github.com/ZhuLinsen/daily_stock_analysis/releases).
 
+## [3.35.0-cv-edition-patch5] - 2026-11-29
+
+CV Edition 维护版：把每日总结做成「配好邮箱就自动收到」的能力，并让邮件正文在手机上真正可读。
+
+- [新功能] 每日投资总结：配置邮箱后每天定时发出一封总结，含当日市场概况、账户与持仓表现、风险与集中度、AI 生成的后市展望与调仓建议；LLM 不可用时自动降级为规则文字，按天幂等，不会重复发送。
+- [新功能] 总结邮件图片版：概览卡片、账户分项、持仓明细、资产结构四张图直接内嵌在邮件里，手机上不需要左右拖动表格。`DAILY_SUMMARY_IMAGE_ENABLED=false` 可回到 Markdown 版；缺少中文字体的环境自动降级，不影响投递。
+- [新功能] 设置项 `DAILY_SUMMARY_ENABLED` / `DAILY_SUMMARY_TIME` / `DAILY_SUMMARY_LLM_ENABLED` / `DAILY_SUMMARY_IMAGE_ENABLED`，在「通知 → 邮件」分类下可直接修改。
+- [改进] 邮件发送新增可选直连出口：`EMAIL_SMTP_LOCAL_ADDRESS` 留空时若普通连接失败，会自动探测本机地址重试一次；填 `auto` 可强制自动挑选，填具体 IPv4 可精确指定。企业内网或系统级 TUN 代理环境不再需要手填网卡地址。
+- [修复] 每日总结的去重记录原先写在安装目录旁的数据库里（配置默认路径是相对路径）；现在固定与持仓数据库落在同一文件，只读安装目录也不会静默失效。
+- [修复] 非交易日把「今日涨跌」显示成 `+0.00%`，现在显示 `—`，避免误读为「全天没动」。
+- [修复] 市场复盘可能取到别的市场（例如 A 股组合配上美股指数），现在按区域匹配。
+- [修复] 多币种持仓的未实现盈亏百分比、账户级「较基准日」口径错误，现按基准币成本计算；不可比时显示 `—` 而不是编造数字。
+- [修复] 总结邮件预览命令在默认配置下只返回 `disabled`；已发送后的每分钟轮询日志由 info 降为 debug。
+- [依赖] 显式声明 `pillow>=10`（总结邮件图片渲染；此前仅作为 `newspaper3k` 的传递依赖存在）。
+
 ## [3.35.0-cv-edition-patch3] - 2026-11-27
 
 - [新功能] 四套角色主题：高更康子、山师芽吹、小金萌智子、福贺久留美。每套取自角色立绘的特征色，按钮、链接、焦点环、选中态、侧栏、标签页与图表主色全部跟随，亮色与暗色各一套配色。

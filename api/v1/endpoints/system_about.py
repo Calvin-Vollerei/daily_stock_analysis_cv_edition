@@ -127,7 +127,7 @@ def current_version() -> Tuple[str, str]:
 
 
 def _version_key(value: str) -> Tuple[Tuple[int, ...], str]:
-    """Comparable key for tags such as ``v3.35.0-cv-edition-patch3``."""
+    """Comparable key for tags such as ``v3.35.0-cv-edition-patch5``."""
     text = (value or "").strip().lower().lstrip("v")
     match = re.match(r"^(\d+(?:\.\d+)*)(.*)$", text)
     if not match:

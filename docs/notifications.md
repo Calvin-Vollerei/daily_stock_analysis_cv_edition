@@ -10,7 +10,7 @@
 | 企业微信 | 静态配置 | `WECHAT_WEBHOOK_URL` | `WECHAT_MSG_TYPE` | 配置后参与批量通知发送 |
 | 飞书 Webhook / App Bot | 静态配置 | `FEISHU_WEBHOOK_URL` 或 `FEISHU_APP_ID` + `FEISHU_APP_SECRET` + `FEISHU_CHAT_ID` | `FEISHU_WEBHOOK_SECRET`, `FEISHU_WEBHOOK_KEYWORD`, `FEISHU_RECEIVE_ID_TYPE`, `FEISHU_DOMAIN` | Webhook URL 优先；未配置 Webhook 时，App Bot 三元组可主动向指定群/用户推送。`FEISHU_STREAM_ENABLED` 仅代表事件订阅 / Stream Bot，不参与主动通知配置完成判断 |
 | Telegram | 静态配置 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | `TELEGRAM_MESSAGE_THREAD_ID` | token 与 chat id 必须同时存在 |
-| 邮件 | 静态配置 | `EMAIL_SENDER`, `EMAIL_PASSWORD` | `EMAIL_RECEIVERS`, `EMAIL_SENDER_NAME` | `EMAIL_RECEIVERS` 留空时发给自己 |
+| 邮件 | 静态配置 | `EMAIL_SENDER`, `EMAIL_PASSWORD` | `EMAIL_RECEIVERS`, `EMAIL_SENDER_NAME`, `EMAIL_SMTP_HOST`, `EMAIL_SMTP_PORT`, `EMAIL_SMTP_LOCAL_ADDRESS` | `EMAIL_RECEIVERS` 留空时发给自己；`EMAIL_SMTP_*` 只做传输层覆盖，不能单独启用邮件渠道 |
 | Pushover | 静态配置 | `PUSHOVER_USER_KEY`, `PUSHOVER_API_TOKEN` | - | 两个 key 必须同时存在 |
 | ntfy | 静态配置 | `NTFY_URL` | `NTFY_TOKEN`, `WEBHOOK_VERIFY_SSL` | `NTFY_URL` 必须包含 topic path，例如 `https://ntfy.sh/my-topic` |
 | Gotify | 静态配置 | `GOTIFY_URL`, `GOTIFY_TOKEN` | `WEBHOOK_VERIFY_SSL` | `GOTIFY_URL` 是 server base URL，不包含 `/message`；token 通过 `X-Gotify-Key` Header 发送 |
@@ -29,6 +29,65 @@ Discord 长报告发送复用现有分片链路：单条 `content` 运行时不�
 
 Telegram 文本消息遇到 HTTP 429 时，优先按 [Bot API 的 `parameters.retry_after`](https://core.telegram.org/bots/api#responseparameters) 等待；该字段不可用时使用 `Retry-After` 响应头，再回退到指数退避。每条消息仍最多尝试 3 次，最后一次失败后不再等待或重试。
 
+### 邮件：SMTP 直连出口
+
+默认行为不变：按发件人域名自动识别 SMTP 服务器与端口，直接 `SMTP_SSL` 连接。若所在网络把所有出站流量交给系统级 TUN 代理（例如全局模式的 Clash），境外节点往往封禁 25/465/587，表现为「TCP 能连、TLS 握手超时」，此时邮件发送会失败，而 `Test-NetConnection` 仍显示端口可达。
+
+设置 `EMAIL_SMTP_LOCAL_ADDRESS` 为**本机物理网卡的 IPv4**（例如 `192.168.44.4`）即可绕开：
+
+1. 先通过 DoH（AliDNS / DNSPod）解析 SMTP 服务器的真实 A 记录，避免被劫持解析成代理的合成地址；
+2. socket 绑定该源地址后再直连，使连接不被 TUN 接管；
+3. TLS 的 SNI 与证书校验仍使用真实域名，不会降级校验。
+
+`EMAIL_SMTP_HOST` / `EMAIL_SMTP_PORT` 用于自动识别失效的少见服务商；三项都留空即完全保持旧行为。源地址由 DHCP 分配，网络切换后可能变化，改动后请用一次真实发送确认。
+
+### 每日投资总结邮件
+
+在已有邮件渠道之上，增加一个「每天定时发一封总结」的能力。它不是把原始分析报告原样转发，而是把本地数据重新组织成四段：
+
+1. **今日市场概况**：读取本地已落库的大盘复盘（`analysis_history` 中 `report_type=market_review` 的 `market_review_payload`），取主要指数涨跌幅、市场温度（market light）与复盘结论/仓位建议；正文会标出这份复盘的**实际复盘日期**，因此周末/节假日或未开启大盘复盘调度时，看到的是最近一次落库的复盘而不是当天数据；
+2. **账户与持仓表现**：按只读方式回放持仓（不写入数据库），给出总资产、今日盈亏（对比上一个已记录的净值日期）、累计浮动盈亏、现金，以及权重最高的持仓明细。今日盈亏只在「今天持有的账户集合与币种都能在历史快照里找到对应记录」时给出，否则显示 `—`，避免把新增账户入金算成收益、把已清仓账户算成亏损；
+3. **风险与集中度**：复用 `PORTFOLIO_RISK_CONCENTRATION_ALERT_PCT` / `PORTFOLIO_RISK_STOP_LOSS_ALERT_PCT` / `PORTFOLIO_RISK_DRAWDOWN_ALERT_PCT` 阈值，给出集中度、止损警戒、当前回撤与缺价提示。回撤需要至少两个净值快照，不足时正文直接写明「暂不计算回撤」；多币种组合（账户基准币种不一致）不计算回撤，避免把不同币种的历史净值直接相加；
+4. **后市展望与调仓建议**：复用 `LLM_CHANNELS` 配置的现有链路（`GeminiAnalyzer.generate_text`）生成一段展望+调仓建议；LLM 不可用或返回空时会**降级为规则化文字**，邮件照常发送。
+
+配置只有四项，收件人继续复用 `EMAIL_RECEIVERS`（留空则发给发件人自己）：
+
+```bash
+DAILY_SUMMARY_ENABLED=true       # 默认 false
+DAILY_SUMMARY_TIME=22:00         # 本地时区 HH:MM，默认 22:00
+DAILY_SUMMARY_LLM_ENABLED=true   # 默认 true；关闭后只用规则化文字，不调用 LLM
+DAILY_SUMMARY_IMAGE_ENABLED=true # 默认 true；图片版正文，无字体环境自动降级为 Markdown
+```
+
+正文默认是**图片版**：表格不再以 Markdown 表格出现，而是渲染成 4 张内嵌 PNG（`Content-ID`，逻辑宽度 860 px、`SCALE=2` 高清输出，HTML 里按 `width:100%;height:auto;max-width:760px` 等比缩放，四张合计控制在 500 KB 内）：
+
+1. **组合概览**：总资产 / 今日盈亏 / 浮动盈亏 / 持仓市值 / 可用现金，金额与百分比的口径、小数位与 Markdown 版完全一致；
+2. **账户分项**：每个账户的币种、权益、占比、较基准日变动（多币种组合无法换算占比时显示 `—`，不混币种相加）；
+3. **持仓**：权重最高的前 8 个持仓（与 Markdown 表格同一上限 `MAX_TABLE_POSITIONS`），超出时脚注写明「仅列出权重最高的 8 个持仓」；
+4. **资产结构**：按 A 股 / 港股 / 美股 / 其他 / 现金拆分的资产结构环形图（分母是总资产）。
+
+邮件结构为 `multipart/related` → `multipart/alternative`（纯文本 + HTML）→ 每张图一个 `Content-ID` 分部；纯文本 alternative 仍是完整 Markdown 正文，因此客户端不显示图片时信息不丢。市场、风险、展望继续保持短段落文本，不转成图片。
+
+降级策略：**Pillow 缺失、找不到中文字体（精简 Linux / Docker / CI 常见）、任一图片渲染异常、MIME 组装异常**都会安静回退到原来的 Markdown 邮件，只在日志里留一条英文 warning（`Daily summary images unavailable, falling back to the Markdown email`），不会让当天总结发布失败。想固定使用 Markdown 版：`DAILY_SUMMARY_IMAGE_ENABLED=false`。
+
+调度与幂等：
+
+- 该任务挂在运行中进程的 runtime scheduler 上，作为 background task 每隔一个调度轮询周期检查一次时钟；即使 `SCHEDULE_ENABLED=false`（不做定时分析），只要开启了总结邮件，runtime scheduler 仍会启动这个任务。
+- 每个自然日只发送一次：发送前先在同一个 SQLite 文件里写入 `daily_summary_deliveries` 认领行（`INSERT OR IGNORE`），因此进程重启、CLI 与 API 进程并存都不会重复发送。
+- 若进程在当天 `DAILY_SUMMARY_TIME` 之后才启动，会在启动后补发一次（仍受同一天只发一次约束）；若进程整天没运行，则该日不发。
+- 发送失败会写日志并记录 `failed` 状态，不会中断分析、调度或 API 主流程；同一天不会自动重试（避免重复投递），需要人工补发时用下面的手工命令加 `--force`。
+
+手工自测（离线渲染，不发信、不写认领记录，不受 `DAILY_SUMMARY_ENABLED` 与发送时间限制）：
+
+```bash
+# 只渲染并打印正文，用于确认数据与排版
+python -m src.services.daily_summary_service --print
+# 真正发送一次（忽略开关/时间窗/当日认领）
+python -m src.services.daily_summary_service --send --force
+```
+
+排障关注点：`daily_summary` 相关日志为英文；认领记录查 `daily_summary_deliveries` 表（`status`：`sending` / `sent` / `failed`）。恢复方式：删掉当天的 `daily_summary_deliveries` 行即可重新发送；关闭能力只需 `DAILY_SUMMARY_ENABLED=false`。
+
 ## Minimal / Advanced 分层
 
 - Minimal key：足以启用一个通知渠道的最小配置。
@@ -37,7 +96,7 @@ Telegram 文本消息遇到 HTTP 429 时，优先按 [Bot API 的 `parameters.re
 - P4 的 `NOTIFICATION_DEDUP_TTL_SECONDS`、`NOTIFICATION_COOLDOWN_SECONDS`、`NOTIFICATION_QUIET_HOURS`、`NOTIFICATION_TIMEZONE`、`NOTIFICATION_MIN_SEVERITY`、`NOTIFICATION_DAILY_DIGEST_ENABLED` 属于 Advanced key：只影响已启用静态渠道的发送策略，不会单独启用渠道。
 - `REPORT_SHOW_LLM_MODEL` 是报告展示开关：默认 `true` 时在通知报告底部显示本次分析使用的 LLM 模型，设为 `false` 时隐藏。该参数仅影响报告渲染，不会更改运行时的 provider/model/Base URL、LiteLLM 路由、模型保存、迁移或清理逻辑；回退方式为改回 `true` 或删除该变量。
 - `WEBHOOK_VERIFY_SSL` 是读取该配置的 webhook-style HTTPS 通知请求共用的证书校验开关。
-- WebPush、Apprise、更细粒度路由、跨进程降噪和真实每日摘要暂不进入运行时实现；相关配置如未来引入，应先更新本文档、`.env.example`、Web 元数据与回归测试。
+- WebPush、Apprise、更细粒度路由和跨进程降噪暂不进入运行时实现；相关配置如未来引入，应先更新本文档、`.env.example`、Web 元数据与回归测试。「每日投资总结邮件」是独立的总结能力（见上文「每日投资总结邮件」），与 `NOTIFICATION_DAILY_DIGEST_ENABLED` 的降噪摘要不是同一条链路。
 - Bark 保持 custom webhook 基线，不新增 `BARK_*` 一等配置。
 - 飞书 App Bot 发送路径复用 `requirements.txt` 中已有的 `lark-oapi>=1.0.0`，不是新增依赖；标准源码安装、Docker、GitHub Actions daily workflow 和桌面构建链路均通过 `pip install -r requirements.txt` 安装。官方依据：[Feishu message create OpenAPI](https://open.feishu.cn/document/server-docs/im-v1/message/create)、[lark-oapi PyPI](https://pypi.org/project/lark-oapi/)、[SDK repo](https://github.com/larksuite/oapi-sdk-python)。App Bot 文件上传依赖同一 SDK 的 `im.v1.file.create` API，官方文档：[Feishu file create OpenAPI](https://open.feishu.cn/document/server-docs/im-v1/file/create)。
 

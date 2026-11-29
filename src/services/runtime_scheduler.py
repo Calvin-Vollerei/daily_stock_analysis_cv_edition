@@ -28,6 +28,7 @@ RUNTIME_SCHEDULER_SUPPRESS_START_ENV = "DSA_RUNTIME_SCHEDULER_SUPPRESS_START"
 RUNTIME_SCHEDULER_ARGS_ENV = "DSA_RUNTIME_SCHEDULER_ARGS"
 RUNTIME_SCHEDULER_TIMEOUT_ENV = "DSA_RUNTIME_SCHEDULER_TIMEOUT_SECONDS"
 DEFAULT_RUNTIME_SCHEDULER_TIMEOUT_SECONDS = 45 * 60
+DAILY_SUMMARY_POLL_INTERVAL_SECONDS = 60
 _RUNTIME_ANALYSIS_LOCK = threading.Lock()
 SCHEDULE_ARGS_OVERRIDE_KEYS = {
     "no_notify",
@@ -240,6 +241,36 @@ def build_agent_event_monitor_background_tasks(
         "interval_seconds": interval_seconds,
         "run_immediately": True,
         "name": "agent_event_monitor",
+    }]
+
+
+def build_daily_summary_background_tasks(
+    config: Config,
+    *,
+    config_provider: Callable[[], Config],
+) -> List[Dict[str, Any]]:
+    """Build the background task that sends the daily summary email.
+
+    The task polls the clock instead of registering a second daily job, so it
+    works even when ``SCHEDULE_ENABLED`` is false (no analysis schedule) and
+    keeps the same per-day delivery claim across restarts.
+    """
+    if not getattr(config, "daily_summary_enabled", False):
+        return []
+
+    from src.services.daily_summary_service import (
+        DAILY_SUMMARY_TASK_NAME,
+        run_daily_summary_if_due,
+    )
+
+    def daily_summary_task() -> None:
+        run_daily_summary_if_due(config_provider)
+
+    return [{
+        "task": daily_summary_task,
+        "interval_seconds": DAILY_SUMMARY_POLL_INTERVAL_SECONDS,
+        "run_immediately": True,
+        "name": DAILY_SUMMARY_TASK_NAME,
     }]
 
 
@@ -645,7 +676,48 @@ class RuntimeSchedulerService:
     def _current_background_tasks(self, config: Config) -> List[Dict[str, Any]]:
         if self._background_tasks_provider is not None:
             return self._background_tasks_provider(config)
-        return self._current_agent_event_monitor_background_tasks(config)
+        return [
+            *self._current_agent_event_monitor_background_tasks(config),
+            *self._current_daily_summary_background_tasks(config),
+        ]
+
+    def _current_daily_summary_background_tasks(self, config: Config) -> List[Dict[str, Any]]:
+        """Return the daily summary email task when the feature is enabled."""
+        from src.services.daily_summary_service import DAILY_SUMMARY_TASK_NAME
+
+        name = DAILY_SUMMARY_TASK_NAME
+        if not getattr(config, "daily_summary_enabled", False):
+            self._background_task_cache.pop(name, None)
+            self._background_task_registered_names.discard(name)
+            return []
+
+        cached = self._background_task_cache.get(name)
+        if cached is None:
+            entries = build_daily_summary_background_tasks(
+                config,
+                config_provider=self._reload_config,
+            )
+            if not entries:
+                self._background_task_cache.pop(name, None)
+                self._background_task_registered_names.discard(name)
+                return []
+            cached = dict(entries[0])
+            cached["name"] = name
+            self._background_task_cache[name] = cached
+
+        run_immediately = (
+            bool(cached.get("run_immediately", False))
+            and name not in self._background_task_registered_names
+        )
+        self._background_task_registered_names.add(name)
+        return [{
+            "task": cached["task"],
+            "interval_seconds": int(
+                cached.get("interval_seconds", DAILY_SUMMARY_POLL_INTERVAL_SECONDS)
+            ),
+            "run_immediately": run_immediately,
+            "name": name,
+        }]
 
     def _current_agent_event_monitor_background_tasks(self, config: Config) -> List[Dict[str, Any]]:
         name = "agent_event_monitor"
@@ -701,10 +773,11 @@ class RuntimeSchedulerService:
                 self.stop()
                 return
             config = self._config_provider()
-            if not self._is_schedule_enabled(config):
+            background_tasks = self._current_background_tasks(config)
+            schedule_enabled = self._is_schedule_enabled(config)
+            if not schedule_enabled and not background_tasks:
                 self.stop()
                 return
-            background_tasks = self._current_background_tasks(config)
             self.stop()
             with self._analysis_process_lock:
                 generation = self._analysis_generation
@@ -723,13 +796,22 @@ class RuntimeSchedulerService:
                 register_signals=False,
                 pass_scheduled_for=True,
             )
-            if run_immediately and self._run_immediately_in_background:
-                scheduler.set_daily_task(scheduled_analysis, run_immediately=False)
-            else:
-                scheduler.set_daily_task(
-                    scheduled_analysis,
-                    run_immediately=run_immediately,
+            if not schedule_enabled:
+                # Background tasks (e.g. the daily summary email) still need the
+                # scheduler loop, so it runs without the daily analysis job.
+                logger.info(
+                    "Runtime scheduler started for background tasks only "
+                    "(SCHEDULE_ENABLED=false, tasks=%s)",
+                    ",".join(str(entry.get("name")) for entry in background_tasks),
                 )
+            if schedule_enabled:
+                if run_immediately and self._run_immediately_in_background:
+                    scheduler.set_daily_task(scheduled_analysis, run_immediately=False)
+                else:
+                    scheduler.set_daily_task(
+                        scheduled_analysis,
+                        run_immediately=run_immediately,
+                    )
             for entry in background_tasks:
                 scheduler.add_background_task(
                     entry["task"],
@@ -737,7 +819,7 @@ class RuntimeSchedulerService:
                     run_immediately=entry.get("run_immediately", False),
                     name=entry.get("name"),
                 )
-            if run_immediately and self._run_immediately_in_background:
+            if schedule_enabled and run_immediately and self._run_immediately_in_background:
                 self._run_in_background_thread(scheduled_analysis)
             thread = threading.Thread(
                 target=scheduler.run,
@@ -774,11 +856,10 @@ class RuntimeSchedulerService:
         if not self._owns_schedule:
             self.stop()
             return
-        config = self._config_provider()
-        if self._is_schedule_enabled(config):
-            self.start(run_immediately=run_immediately)
-        else:
-            self.stop()
+        # ``start`` decides on its own whether the analysis schedule and/or the
+        # background tasks need the loop, so a schedule-disabled profile with an
+        # enabled background task still starts.
+        self.start(run_immediately=run_immediately)
 
     def run_now(self) -> Dict[str, Any]:
         if not self._start_analysis_watchdog():

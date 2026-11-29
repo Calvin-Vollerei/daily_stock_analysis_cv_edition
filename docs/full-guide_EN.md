@@ -297,6 +297,12 @@ For the notification baseline, diagnostics, and deployment notes, see [Notificat
 | `EMAIL_PASSWORD` | Email authorization code (not login password) | Optional |
 | `EMAIL_RECEIVERS` | Receiver emails (comma-separated, leave empty to send to self) | Optional |
 | `EMAIL_SENDER_NAME` | Sender display name | Optional |
+| `EMAIL_SMTP_HOST` / `EMAIL_SMTP_PORT` | SMTP server/port override (leave empty to auto-detect from the sender domain) | Optional |
+| `EMAIL_SMTP_LOCAL_ADDRESS` | Bind a local physical NIC IPv4 to connect to SMTP directly, bypassing a system-wide TUN proxy (see [notifications.md](notifications.md)) | Optional |
+| `DAILY_SUMMARY_ENABLED` | Daily summary email switch (default false): send one digest after `DAILY_SUMMARY_TIME`, reusing `EMAIL_SENDER` / `EMAIL_PASSWORD` / `EMAIL_RECEIVERS`; at most one per calendar day | Optional |
+| `DAILY_SUMMARY_TIME` | Daily summary send time `HH:MM` (local time, default `22:00`) | Optional |
+| `DAILY_SUMMARY_LLM_ENABLED` | Include an LLM outlook paragraph in the digest (default true; falls back to rule-based text on failure) | Optional |
+| `DAILY_SUMMARY_IMAGE_ENABLED` | Render the digest tables (overview, accounts, holdings, allocation) as inline PNGs instead of Markdown tables (default true; falls back to Markdown when Pillow or a CJK font is unavailable) | Optional |
 | `STOCK_GROUP_N` / `EMAIL_GROUP_N` | Email routing groups (Issue #268): `STOCK_GROUP_N` should stay within `STOCK_LIST` and only changes email recipients | Optional |
 | `CUSTOM_WEBHOOK_URLS` | Custom Webhook (comma-separated) | Optional |
 | `CUSTOM_WEBHOOK_BEARER_TOKEN` | Custom Webhook Bearer Token | Optional |
