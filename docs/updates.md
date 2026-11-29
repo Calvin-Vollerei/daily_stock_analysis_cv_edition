@@ -20,6 +20,10 @@
 
 ## 用法
 
+应用内更新：**设置 → 关于 → 检查更新**，发现新版本后点「立即更新」，应用会自行关闭、替换文件并重启。
+
+命令行更新：
+
 ```powershell
 # 检查是否有新版
 powershell -NoProfile -ExecutionPolicy Bypass -File .\update-dsa.ps1 -CheckOnly

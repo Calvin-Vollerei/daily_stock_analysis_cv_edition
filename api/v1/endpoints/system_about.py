@@ -18,6 +18,8 @@ import json
 import logging
 import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -257,3 +259,104 @@ def check_update() -> UpdateCheckResponse:
         _version_key(latest_version) > _version_key(version)
     )
     return base
+
+# ---------------------------------------------------------------------------
+# In-place update: the desktop edition cannot reuse the NSIS installer to
+# upgrade (the previous uninstaller wipes the install directory, which holds
+# `data/` and `.env`). Instead the app shells out to the bundled updater script,
+# which replaces only `resources/app.asar` + `resources/backend`.
+# ---------------------------------------------------------------------------
+UPDATE_SCRIPT_ENV = "DSA_UPDATE_SCRIPT"
+UPDATE_SCRIPT_NAME = "update-dsa.ps1"
+DEFAULT_UPDATE_SCRIPT = Path("updater") / UPDATE_SCRIPT_NAME
+UPDATE_LAUNCHER_NAME = "apply-update.bat"
+
+
+class UpdateApplyResponse(BaseModel):
+    """Result of asking the app to update itself."""
+
+    started: bool
+    message: str
+    script: Optional[str] = None
+
+
+def _update_script_path() -> Optional[Path]:
+    override = _env(UPDATE_SCRIPT_ENV)
+    if override:
+        candidate = Path(override)
+        if candidate.is_file():
+            return candidate
+    candidates = []
+    try:
+        # packaged layout: <install>/resources/backend/stock_analysis/stock_analysis.exe
+        candidates.append(Path(sys.executable).resolve().parents[2] / DEFAULT_UPDATE_SCRIPT)
+    except Exception:  # noqa: BLE001 - sys.executable is always defined, but be safe
+        pass
+    # source checkout: <repo>/api/v1/endpoints/system_about.py
+    candidates.append(Path(__file__).resolve().parents[3] / "scripts" / UPDATE_SCRIPT_NAME)
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+@router.post(
+    "/update/apply",
+    response_model=UpdateApplyResponse,
+    summary="Start the in-place updater",
+    description=(
+        "Launch the bundled update script. It replaces the application files only, "
+        "then restarts the app; user data and configuration stay untouched."
+    ),
+)
+def apply_update() -> UpdateApplyResponse:
+    """Spawn the updater in a detached process and return immediately."""
+    script = _update_script_path()
+    if script is None:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "error": "updater_missing",
+                "message": "This installation has no bundled updater; update manually from the release page.",
+            },
+        )
+    if script.parent.name != "updater":
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "updater_not_installed",
+                "message": "The updater only runs from an installed copy, not from a source checkout.",
+            },
+        )
+    install_dir = script.parents[2]
+    launcher = script.parent / UPDATE_LAUNCHER_NAME
+    if launcher.is_file():
+        # A .bat launcher avoids quoting problems: CreateProcess gets one path,
+        # and the batch file resolves the install directory relative to itself.
+        argv = [str(launcher)]
+        cwd = str(launcher.parent)
+    else:
+        argv = [
+            "cmd",
+            "/c",
+            f'powershell -NoProfile -ExecutionPolicy Bypass -File "{script}" -InstallDir "{install_dir}"',
+        ]
+        cwd = None
+    creationflags = 0
+    if os.name == "nt":
+        creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        subprocess.Popen(argv, cwd=cwd, close_fds=True, creationflags=creationflags)
+    except Exception as exc:  # noqa: BLE001 - surface a readable message
+        logger.warning("Failed to start the updater: %s", exc)
+        raise HTTPException(
+            status_code=500,
+            detail={"error": "updater_spawn_failed", "message": str(exc)},
+        ) from exc
+    logger.info("Updater started from %s for %s", script, install_dir)
+    return UpdateApplyResponse(
+        started=True,
+        message="Updater started. The app will close and restart automatically.",
+        script=str(script),
+    )
+

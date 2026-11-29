@@ -30,7 +30,13 @@ export interface UpdateCheckResponse {
   error?: string | null;
 }
 
-/** 关于页用到的两个只读接口：版本信息与更新检查。 */
+export interface UpdateApplyResponse {
+  started: boolean;
+  message: string;
+  script?: string | null;
+}
+
+/** 关于页用到的接口：版本信息、更新检查与一键更新。 */
 export const systemAboutApi = {
   async getAbout(): Promise<AboutResponse> {
     const response = await apiClient.get<Record<string, unknown>>('/api/v1/system/about');
@@ -40,5 +46,10 @@ export const systemAboutApi = {
   async checkUpdate(): Promise<UpdateCheckResponse> {
     const response = await apiClient.get<Record<string, unknown>>('/api/v1/system/update-check');
     return toCamelCase<UpdateCheckResponse>(response.data);
+  },
+
+  async applyUpdate(): Promise<UpdateApplyResponse> {
+    const response = await apiClient.post<Record<string, unknown>>('/api/v1/system/update/apply');
+    return toCamelCase<UpdateApplyResponse>(response.data);
   },
 };

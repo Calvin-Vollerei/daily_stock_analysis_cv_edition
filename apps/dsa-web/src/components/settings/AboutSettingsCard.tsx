@@ -13,6 +13,13 @@ type CheckState =
   | { kind: 'checking' }
   | { kind: 'done'; result: UpdateCheckResponse };
 
+type ApplyState =
+  | { kind: 'idle' }
+  | { kind: 'starting' }
+  | { kind: 'started' }
+  | { kind: 'unavailable' }
+  | { kind: 'failed' };
+
 /**
  * 「设置 → 关于」：当前版本、更新检查与作者声明。
  *
@@ -24,6 +31,7 @@ export const AboutSettingsCard: React.FC = () => {
   const text = ABOUT_TEXT[language];
   const [about, setAbout] = useState<AboutResponse | null>(null);
   const [state, setState] = useState<CheckState>({ kind: 'idle' });
+  const [applyState, setApplyState] = useState<ApplyState>({ kind: 'idle' });
 
   useEffect(() => {
     let cancelled = false;
@@ -62,6 +70,17 @@ export const AboutSettingsCard: React.FC = () => {
       });
     }
   }, [about]);
+
+  const handleUpdate = useCallback(async () => {
+    setApplyState({ kind: 'starting' });
+    try {
+      await systemAboutApi.applyUpdate();
+      setApplyState({ kind: 'started' });
+    } catch (error) {
+      const status = (error as { response?: { status?: number } }).response?.status;
+      setApplyState({ kind: status === 404 || status === 400 ? 'unavailable' : 'failed' });
+    }
+  }, []);
 
   const version = about?.version?.trim() || '';
   const sourceLabel = about?.versionSource === 'desktop' ? text.sourceDesktop : about?.versionSource === 'backend' ? text.sourceBackend : '';
@@ -111,7 +130,28 @@ export const AboutSettingsCard: React.FC = () => {
                 {text.openRelease}
               </a>
             ) : null}
+            {done?.updateAvailable ? (
+              <Button
+                type="button"
+                variant="settings-primary"
+                size="sm"
+                onClick={() => void handleUpdate()}
+                disabled={applyState.kind === 'starting' || applyState.kind === 'started'}
+              >
+                {applyState.kind === 'starting' ? text.updating : text.updateNow}
+              </Button>
+            ) : null}
           </div>
+
+          {applyState.kind === 'started' ? (
+            <p className="text-xs text-[hsl(var(--warning))]">{text.updateStarted}</p>
+          ) : null}
+          {applyState.kind === 'unavailable' ? (
+            <p className="text-xs text-muted-text">{text.updateUnavailable}</p>
+          ) : null}
+          {applyState.kind === 'failed' ? (
+            <p className="text-xs text-[hsl(var(--danger))]">{text.checkFailed.replace('{reason}', text.errorNetwork)}</p>
+          ) : null}
         </div>
       </SettingsSectionCard>
 

@@ -40,6 +40,14 @@
       {
         "from": "../../scripts/desktop-sidecars-example",
         "to": "desktop-sidecars"
+      },
+      {
+        "from": "../../scripts/update-dsa.ps1",
+        "to": "updater/update-dsa.ps1"
+      },
+      {
+        "from": "../../scripts/apply-update.bat",
+        "to": "updater/apply-update.bat"
       }
     ],
     "win": {

@@ -166,6 +166,10 @@ export const ABOUT_TEXT = {
     upToDate: '已是最新版本（{version}）',
     updateAvailable: '发现新版本 {version}',
     openRelease: '打开发布页',
+    updateNow: '立即更新',
+    updating: '正在更新…',
+    updateStarted: '更新已开始，应用会在几秒后自动关闭并重启。',
+    updateUnavailable: '当前副本不支持一键更新，请从发布页下载。',
     checkFailed: '检查失败：{reason}',
     errorNetwork: '网络不可达',
     errorNoRelease: '仓库还没有发布版本',
@@ -190,6 +194,10 @@ export const ABOUT_TEXT = {
     upToDate: 'Up to date ({version})',
     updateAvailable: 'Version {version} is available',
     openRelease: 'Open release',
+    updateNow: 'Update now',
+    updating: 'Updating...',
+    updateStarted: 'Update started. The app will close and restart in a few seconds.',
+    updateUnavailable: 'This copy cannot self-update. Download it from the release page.',
     checkFailed: 'Check failed: {reason}',
     errorNetwork: 'network unreachable',
     errorNoRelease: 'the repository has no published release yet',
@@ -202,3 +210,4 @@ export const ABOUT_TEXT = {
     licenseNote: 'This distribution follows the upstream MIT license; the original copyright belongs to the upstream author.',
   },
 } as const;
+
