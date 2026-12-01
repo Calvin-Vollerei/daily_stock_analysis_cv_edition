@@ -416,6 +416,72 @@ class EmailSender:
 
         raise last_error or smtplib.SMTPConnectError(-1, b'no usable local address')
     
+    def _deliver_markdown_report(
+        self,
+        content: str,
+        subject: Optional[str],
+        receivers: List[str],
+        timeout_seconds: Optional[float] = None,
+    ) -> Tuple[bool, Optional[str], Optional[str]]:
+        """Send one Markdown report and return ``(ok, error_code, error_detail)``.
+
+        The transport concerns stay here so callers that need a per-recipient
+        result (the send-report confirmation page) can reuse the exact same
+        SMTP outlet as the scheduled notifications instead of a second one.
+        """
+        if not self._is_email_configured():
+            logger.warning("Email configuration incomplete, skipping notification")
+            return False, 'email_not_configured', None
+
+        sender = self._email_config['sender']
+        password = self._email_config['password']
+        server: Optional[smtplib.SMTP] = None
+
+        try:
+            # 生成主题
+            if subject is None:
+                date_str = datetime.now().strftime('%Y-%m-%d')
+                subject = f"📈 股票智能分析报告 - {date_str}"
+
+            sanitized_content = strip_hidden_markdown_metadata(content).strip()
+
+            # 将 Markdown 转换为简单 HTML
+            html_content = markdown_to_html_document(sanitized_content)
+
+            # 构建邮件
+            msg = MIMEMultipart('alternative')
+            msg['Subject'] = Header(subject, 'utf-8')
+            msg['From'] = self._format_sender_address(sender)
+            msg['To'] = ', '.join(receivers)
+
+            # 添加纯文本和 HTML 两个版本
+            text_part = MIMEText(sanitized_content, 'plain', 'utf-8')
+            html_part = MIMEText(html_content, 'html', 'utf-8')
+            msg.attach(text_part)
+            msg.attach(html_part)
+
+            # 自动识别 SMTP 配置（可用 EMAIL_SMTP_HOST/PORT/LOCAL_ADDRESS 覆盖）
+            target = self._resolve_smtp_target(sender)
+            server = self._open_smtp(target, timeout_seconds)
+
+            server.login(sender, password)
+            server.send_message(msg)
+
+            logger.info(f"Email sent successfully to recipients: {receivers}")
+            return True, None, None
+
+        except smtplib.SMTPAuthenticationError:
+            logger.error("Email send failed: authentication error, please check email and auth code")
+            return False, 'authentication_failed', None
+        except smtplib.SMTPConnectError as e:
+            logger.error(f"Email send failed: unable to connect to SMTP server - {e}")
+            return False, 'smtp_connect_failed', str(e)
+        except Exception as e:
+            logger.error(f"Failed to send email: {e}")
+            return False, 'send_failed', str(e)
+        finally:
+            self._close_server(server)
+
     def send_to_email(
         self,
         content: str,
@@ -435,59 +501,37 @@ class EmailSender:
         Returns:
             是否发送成功
         """
-        if not self._is_email_configured():
-            logger.warning("Email configuration incomplete, skipping notification")
-            return False
-        
-        sender = self._email_config['sender']
-        password = self._email_config['password']
-        receivers = receivers or self._email_config['receivers']
-        server: Optional[smtplib.SMTP] = None
-        
-        try:
-            # 生成主题
-            if subject is None:
-                date_str = datetime.now().strftime('%Y-%m-%d')
-                subject = f"📈 股票智能分析报告 - {date_str}"
+        ok, _error_code, _error_detail = self._deliver_markdown_report(
+            content,
+            subject,
+            receivers or self._email_config['receivers'],
+            timeout_seconds,
+        )
+        return ok
 
-            sanitized_content = strip_hidden_markdown_metadata(content).strip()
-            
-            # 将 Markdown 转换为简单 HTML
-            html_content = markdown_to_html_document(sanitized_content)
-            
-            # 构建邮件
-            msg = MIMEMultipart('alternative')
-            msg['Subject'] = Header(subject, 'utf-8')
-            msg['From'] = self._format_sender_address(sender)
-            msg['To'] = ', '.join(receivers)
-            
-            # 添加纯文本和 HTML 两个版本
-            text_part = MIMEText(sanitized_content, 'plain', 'utf-8')
-            html_part = MIMEText(html_content, 'html', 'utf-8')
-            msg.attach(text_part)
-            msg.attach(html_part)
-            
-            # 自动识别 SMTP 配置（可用 EMAIL_SMTP_HOST/PORT/LOCAL_ADDRESS 覆盖）
-            target = self._resolve_smtp_target(sender)
-            server = self._open_smtp(target, timeout_seconds)
-            
-            server.login(sender, password)
-            server.send_message(msg)
-            
-            logger.info(f"Email sent successfully to recipients: {receivers}")
-            return True
-            
-        except smtplib.SMTPAuthenticationError:
-            logger.error("Email send failed: authentication error, please check email and auth code")
-            return False
-        except smtplib.SMTPConnectError as e:
-            logger.error(f"Email send failed: unable to connect to SMTP server - {e}")
-            return False
-        except Exception as e:
-            logger.error(f"Failed to send email: {e}")
-            return False
-        finally:
-            self._close_server(server)
+    def send_to_email_with_detail(
+        self,
+        content: str,
+        subject: Optional[str] = None,
+        receivers: Optional[List[str]] = None,
+        *,
+        timeout_seconds: Optional[float] = None,
+    ) -> Tuple[bool, Optional[str], Optional[str]]:
+        """Same transport as :meth:`send_to_email`, but expose why it failed.
+
+        Returns:
+            ``(ok, error_code, error_detail)``. ``error_code`` is a stable
+            machine-readable token (``authentication_failed``,
+            ``smtp_connect_failed``, ``send_failed``, ``email_not_configured``)
+            so the web UI can translate it, while ``error_detail`` carries the
+            raw SMTP/library message when there is one.
+        """
+        return self._deliver_markdown_report(
+            content,
+            subject,
+            receivers or self._email_config['receivers'],
+            timeout_seconds,
+        )
 
     def send_prepared_message(
         self,

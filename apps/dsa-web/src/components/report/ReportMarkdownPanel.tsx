@@ -8,6 +8,7 @@ import { getReportText, normalizeReportLanguage } from '../../utils/reportLangua
 import { Tooltip } from '../common/Tooltip';
 import { ReportMarkdownBody } from './ReportMarkdownBody';
 import { ShareImageButton } from './ShareImageButton';
+import { EmailSendButton } from './EmailSendButton';
 
 export interface ReportMarkdownPanelProps {
   recordId: number;
@@ -187,6 +188,11 @@ export const ReportMarkdownPanel: React.FC<ReportMarkdownPanelProps> = ({
         </div>
 
         <div className="flex items-center gap-2">
+          <EmailSendButton
+            recordId={recordId}
+            stockCode={stockCode}
+            reportTitle={`${stockName || stockCode}-${stockCode}`}
+          />
           <ShareImageButton
             recordId={recordId}
             reportTitle={`${stockName || stockCode}-${stockCode}`}

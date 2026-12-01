@@ -13,8 +13,10 @@ import os
 import random
 import threading
 import time
+from contextlib import contextmanager
 from datetime import date, datetime, timezone, timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pandas as pd
 import requests
@@ -42,6 +44,27 @@ _EM_LAST_REQUEST_AT = 0.0
 _EM_LOCK = threading.Lock()
 _SOURCE_HEALTH: dict[str, dict[str, object]] = {}
 _SOURCE_HEALTH_LOCK = threading.Lock()
+_TUSHARE_DIRECT_LOCK = threading.Lock()
+
+# Live Tushare answers 40203 with "您没有接口(trade_cal)访问权限" when the token
+# lacks the endpoint permission or points. The shared classifier only matches a
+# fixed list of phrasings and misses this one, so the screening path also checks
+# the response text locally.
+_TUSHARE_PERMISSION_HINTS = ("权限", "积分")
+_TUSHARE_DENIED_HINTS = ("没有", "不足", "缺失", "无权", "denied", "forbidden")
+_TUSHARE_RATE_LIMIT_HINTS = (
+    "每分钟",
+    "每小时",
+    "每天",
+    "每秒",
+    "频次",
+    "频率",
+    "过于频繁",
+    "超过限制",
+    "quota",
+    "rate limit",
+)
+_TUSHARE_PERMISSION_DETAIL = "access denied: endpoint permission or points missing"
 
 
 def fetch_cn_snapshot(source: str = "efinance") -> pd.DataFrame:
@@ -97,7 +120,8 @@ def fetch_snapshot_with_fallback(
     for source in sources:
         disabled_reason = _source_disabled_reason(source)
         if disabled_reason:
-            errors.append(f"{source}: {disabled_reason}")
+            # Already surfaced once; repeating it on every run is pure noise.
+            logger.debug("Skipping snapshot source %s: %s", source, disabled_reason)
             continue
         try:
             df = fetch_cn_snapshot(source)
@@ -105,8 +129,9 @@ def fetch_snapshot_with_fallback(
                 missing = _missing_required_columns(df, required)
                 if missing:
                     error = f"missing required columns {','.join(missing)}"
-                    errors.append(f"{source}: {error}")
-                    _record_source_failure(source, error)
+                    if _record_source_failure(source, error):
+                        errors.append(f"{source}: {error}")
+                    logger.warning("Snapshot source %s returned no usable rows: %s", source, error)
                     continue
                 df.attrs.setdefault("snapshot_source", source)
                 df.attrs["source_errors"] = list(errors)
@@ -121,12 +146,16 @@ def fetch_snapshot_with_fallback(
                 _record_source_success(source, rows=len(df))
                 logger.info("Snapshot fetched from %s: %d rows", source, len(df))
                 return df
-            errors.append(f"{source}: returned empty data")
-            _record_source_failure(source, "returned empty data")
+            if _record_source_failure(source, "returned empty data"):
+                errors.append(f"{source}: returned empty data")
+            logger.warning("Snapshot source %s returned empty data", source)
         except Exception as e:
-            errors.append(f"{source}: {e}")
-            _record_source_failure(source, e)
-            logger.warning("Snapshot source %s failed: %s", source, e)
+            detail = _describe_source_failure(source, e)
+            if _record_source_failure(source, e):
+                errors.append(f"{source}: {detail}")
+                logger.warning("Snapshot source %s failed: %s", source, detail)
+            else:
+                logger.debug("Snapshot source %s failed again: %s", source, detail)
 
     cached = _read_last_good_snapshot(
         fallback_snapshot_path,
@@ -228,6 +257,8 @@ def _record_source_success(source: str, *, rows: int | None = None) -> None:
         state["disabled_until"] = 0.0
         state["disabled_by_permission"] = False
         state["disabled_token_scope"] = None
+        # A recovered source may report the next outage again.
+        state["reported_detail"] = None
         state["last_success_at"] = time.time()
         if rows is not None:
             state["last_rows"] = float(rows)
@@ -235,13 +266,16 @@ def _record_source_success(source: str, *, rows: int | None = None) -> None:
             state["avg_rows"] = previous_avg + (float(rows) - previous_avg) / successes
 
 
-def _record_source_failure(source: str, error: object | None = None) -> None:
+def _record_source_failure(source: str, error: object | None = None) -> bool:
+    """Record a snapshot-source failure and report whether it is user-visible.
+
+    A source keeps failing for the same reason on every run; repeating that
+    notice each time is noise, so an unchanged failure is only logged. A new
+    detail (another gateway, a different error) is surfaced again.
+    """
     now = time.monotonic()
-    permission_denied = (
-        source == "tushare"
-        and isinstance(error, BaseException)
-        and is_tushare_permission_error(error)
-    )
+    permission_denied = source == "tushare" and _is_tushare_permission_failure(error)
+    detail = _describe_source_failure(source, error)
     with _SOURCE_HEALTH_LOCK:
         state = _SOURCE_HEALTH.setdefault(source, {"failures": 0.0, "disabled_until": 0.0})
         failures = float(state.get("failures", 0.0)) + 1.0
@@ -258,6 +292,77 @@ def _record_source_failure(source: str, error: object | None = None) -> None:
             state["disabled_until"] = now + _SOURCE_HEALTH_COOLDOWN_SECONDS
             state["disabled_by_permission"] = False
             state["disabled_token_scope"] = None
+        already_reported = state.get("reported_detail") == detail
+        state["reported_detail"] = detail
+        return not already_reported
+
+
+def _tushare_http_url() -> str:
+    return (
+        os.getenv("TUSHARE_API_URL", "").strip()
+        or os.getenv("TUSHARE_HTTP_URL", "").strip()
+        or _DEFAULT_TUSHARE_HTTP_URL
+    )
+
+
+def _is_tushare_permission_failure(error: object | None) -> bool:
+    """Return True when Tushare denied the endpoint instead of failing the network.
+
+    The live token answers ``40203`` with "您没有接口(trade_cal)访问权限", which the
+    shared classifier does not match. Without this check the 6-hour permission
+    cooldown never arms and every run retries a permanently denied call.
+    """
+    if isinstance(error, BaseException) and is_tushare_permission_error(error):
+        return True
+    text = str(error or "").lower()
+    if not text or any(marker in text for marker in _TUSHARE_RATE_LIMIT_HINTS):
+        return False
+    if not any(marker in text for marker in _TUSHARE_PERMISSION_HINTS):
+        return False
+    return any(marker in text for marker in _TUSHARE_DENIED_HINTS)
+
+
+def _describe_source_failure(source: str, error: object | None) -> str:
+    """Return a short, provider-agnostic failure description for the notice list."""
+    if source == "tushare" and _is_tushare_permission_failure(error):
+        return _TUSHARE_PERMISSION_DETAIL
+    return " ".join(str(error or "unknown error").split())
+
+
+@contextmanager
+def _tushare_direct_network(url: str):
+    """Bypass the process HTTP proxy for the Tushare host.
+
+    Tushare's own client posts through ``requests`` and therefore honours
+    ``HTTP_PROXY``/``NO_PROXY``. The live deployment lists only ``tushare.pro``
+    in ``NO_PROXY`` while the configured Tushare host is ``api.waditu.com``, so a
+    local proxy that is not listening turned a 0.13s Tushare answer into
+    ``ProxyError`` and the UI reported a network outage. A data-source answer
+    must not be hidden by an unrelated proxy setting.
+    """
+    try:
+        host = urlsplit(url).hostname or ""
+    except ValueError:
+        host = ""
+    if not host:
+        yield
+        return
+    with _TUSHARE_DIRECT_LOCK:
+        names = ("NO_PROXY", "no_proxy")
+        saved = {name: os.environ.get(name) for name in names}
+        for name in names:
+            entries = [item.strip() for item in (saved[name] or "").split(",") if item.strip()]
+            if host not in entries:
+                entries.append(host)
+            os.environ[name] = ",".join(entries)
+        try:
+            yield
+        finally:
+            for name, value in saved.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
 
 
 def snapshot_source_health_snapshot(
@@ -641,20 +746,21 @@ def _fetch_tushare() -> pd.DataFrame:
 
     pro = ts.pro_api(token)
     _configure_tushare_client(pro, token=token)
-    trade_date = _resolve_tushare_trade_date(pro)
-    daily = pro.daily(
-        trade_date=trade_date,
-        fields="ts_code,trade_date,close,pct_chg,amount",
-    )
-    daily_basic = pro.daily_basic(
-        trade_date=trade_date,
-        fields="ts_code,turnover_rate,volume_ratio,pe,pb,total_mv,circ_mv",
-    )
-    stock_basic = pro.stock_basic(
-        exchange="",
-        list_status="L",
-        fields="ts_code,symbol,name,industry",
-    )
+    with _tushare_direct_network(_tushare_http_url()):
+        trade_date = _resolve_tushare_trade_date(pro)
+        daily = pro.daily(
+            trade_date=trade_date,
+            fields="ts_code,trade_date,close,pct_chg,amount",
+        )
+        daily_basic = pro.daily_basic(
+            trade_date=trade_date,
+            fields="ts_code,turnover_rate,volume_ratio,pe,pb,total_mv,circ_mv",
+        )
+        stock_basic = pro.stock_basic(
+            exchange="",
+            list_status="L",
+            fields="ts_code,symbol,name,industry",
+        )
 
     if daily is None or daily.empty:
         raise RuntimeError(f"tushare daily returned empty data for {trade_date}")
@@ -670,11 +776,7 @@ def _configure_tushare_client(pro: object, *, token: str) -> None:
     except Exception:
         pass
 
-    http_url = (
-        os.getenv("TUSHARE_API_URL", "").strip()
-        or os.getenv("TUSHARE_HTTP_URL", "").strip()
-        or _DEFAULT_TUSHARE_HTTP_URL
-    )
+    http_url = _tushare_http_url()
     try:
         setattr(pro, "_DataApi__http_url", http_url)
     except Exception:

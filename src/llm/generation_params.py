@@ -22,6 +22,20 @@ _FIXED_TEMPERATURE_LITELLM_MODELS: Dict[str, Dict[str, float]] = {
     },
 }
 
+# Bounded structured-output tasks (the screening JSON ranker) cannot afford
+# hidden reasoning: it is billed against the same ``max_tokens`` allotment as the
+# answer. Measured on the repository's live DeepSeek channel (deepseek-flash,
+# 12 candidates, 2026-12): the model thought by default and spent 1628 of 2048
+# completion tokens on reasoning, so the JSON answer stopped at
+# finish_reason=length. The same request with this body returned no
+# reasoning_content and a complete answer. Only families verified against the
+# live route belong here; a reasoner such as deepseek-reasoner answers nothing
+# useful without thinking, and a route that rejects the switch is recovered by
+# call_litellm_with_param_recovery.
+_STRUCTURED_NON_THINKING_MODEL_FAMILIES: Dict[str, Dict[str, Any]] = {
+    "deepseek-flash": {"thinking": {"type": "disabled"}},
+}
+
 
 @dataclass(frozen=True)
 class TemperatureDirective:
@@ -175,6 +189,31 @@ def resolve_litellm_thinking_enabled(
     if override_thinking_config is not None:
         thinking_config = override_thinking_config
     return _parse_thinking_enabled(thinking_config)
+
+
+def resolve_litellm_structured_thinking_body(
+    model: str,
+    *,
+    model_list: Optional[List[Dict[str, Any]]] = None,
+    request_overrides: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Return the request body that disables hidden reasoning for JSON tasks.
+
+    Only models measured to think by default and to honour an explicit switch
+    are configured here. An operator's explicit thinking setting wins, and an
+    unsupported switch is dropped once by ``call_litellm_with_param_recovery``.
+    """
+    if resolve_litellm_thinking_enabled(
+        model,
+        model_list=model_list,
+        request_overrides=request_overrides,
+    ) is True:
+        return None
+    wire_model = resolve_litellm_wire_model(model, model_list)
+    for family, body in _STRUCTURED_NON_THINKING_MODEL_FAMILIES.items():
+        if _matches_model_family(wire_model, family):
+            return dict(body)
+    return None
 
 
 def _model_parts(model: str) -> List[str]:

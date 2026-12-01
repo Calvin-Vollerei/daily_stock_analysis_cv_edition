@@ -11,6 +11,7 @@ import { getMarketPhaseSummaryLabel, getPartialBarLabel } from '../../utils/mark
 import { getReportText, normalizeReportLanguage } from '../../utils/reportLanguage';
 import { useUiLanguage } from '../../contexts/UiLanguageContext';
 import { ShareImageButton } from './ShareImageButton';
+import { EmailSendButton } from './EmailSendButton';
 
 interface ReportOverviewProps {
   meta: ReportMeta;
@@ -292,11 +293,18 @@ export const ReportOverview: React.FC<ReportOverviewProps> = ({
                   </span>
                 </div>
               </div>
-              <ShareImageButton
-                recordId={meta.id}
-                reportTitle={`${meta.stockName || meta.stockCode}-${meta.stockCode}`}
-                reportLanguage={reportLanguage}
-              />
+              <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
+                <EmailSendButton
+                  recordId={meta.id}
+                  stockCode={meta.stockCode}
+                  reportTitle={`${meta.stockName || meta.stockCode}-${meta.stockCode}`}
+                />
+                <ShareImageButton
+                  recordId={meta.id}
+                  reportTitle={`${meta.stockName || meta.stockCode}-${meta.stockCode}`}
+                  reportLanguage={reportLanguage}
+                />
+              </div>
             </div>
 
             {/* 关键结论 */}

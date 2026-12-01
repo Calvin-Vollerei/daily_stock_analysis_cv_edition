@@ -41,6 +41,88 @@ Telegram 文本消息遇到 HTTP 429 时，优先按 [Bot API 的 `parameters.re
 
 `EMAIL_SMTP_HOST` / `EMAIL_SMTP_PORT` 用于自动识别失效的少见服务商；三项都留空即完全保持旧行为。源地址由 DHCP 分配，网络切换后可能变化，改动后请用一次真实发送确认。
 
+### 邮件：把当前报告发到指定收件人（发送确认页）
+
+收件人只有一个来源：`EMAIL_RECEIVERS`（逗号分隔，留空则发给发件人自己）。报告页（个股报告 / 大盘复盘 / 完整 Markdown 报告）右上角新增「发送到邮箱」按钮，点开后是发送确认页，可以在真正发信之前决定这份报告发给谁：
+
+```bash
+# 固定把报告推送到这个邮箱；需要多人收时就继续用逗号分隔
+EMAIL_RECEIVERS=2966579796@qq.com
+# EMAIL_RECEIVERS=2966579796@qq.com,user2@example.com
+```
+
+确认页的能力：
+
+- **单选模式**：radio，一次只发一个地址（适合"这次只想给自己发"）；
+- **多选模式**：checkbox，可勾多个地址，并提供**全选**与**反选**；
+- **记住我的选择**（默认勾选）：确认后服务端记住这次的选择，下次打开确认页自动填好；前端另存一份 `localStorage` 兜底（接口不可用或换浏览器时仍能恢复上次选择）；
+- **发送中 / 成功 / 失败反馈**：按钮进入 loading，结束后逐地址显示成功或失败，失败会标出**是哪个地址**、以及原因代码对应的文案（`authentication_failed` = 授权码错误，`smtp_connect_failed` = 连不上 SMTP，`send_failed` = 其他发送错误）；
+- **空态**：`EMAIL_RECEIVERS` 为空时，确认页直接提示"还没有配置收件人"，并指向设置页；
+- 中英双语文案走 Web 的 i18n 字典（`apps/dsa-web/src/i18n/uiText.ts`），不硬编码在组件里。
+
+后端只有两个端点，发送复用 `src/notification_sender/email_sender.py` 的既有 SMTP 出口（自动识别服务商、`EMAIL_SMTP_*` 覆盖、TUN 代理下自动绑定本机地址等行为完全一致），没有第二套 SMTP 实现：
+
+**`GET /api/v1/notification/receivers`** — 已配置收件人 + 上次选择
+
+```jsonc
+{
+  "receivers": ["2966579796@qq.com", "user2@example.com"],
+  "last_selection": ["2966579796@qq.com"],
+  "sender": "sender@qq.com",
+  "email_configured": true,
+  "remembered_at": "2026-01-01T09:30:00"
+}
+```
+
+`last_selection` 只保留仍在 `receivers` 内的地址；`email_configured` 为 `false` 表示还缺 `EMAIL_SENDER` / `EMAIL_PASSWORD`。
+
+**`POST /api/v1/notification/send-report`** — 发送某一份报告
+
+```jsonc
+// 请求：record_id（历史记录 ID 或 query_id）与 stock_code 至少给一个；
+// stock_code 形式会取该代码最近一条分析记录
+{
+  "record_id": 123,
+  "receivers": ["2966579796@qq.com"],
+  "remember": true
+}
+```
+
+```jsonc
+// 响应：逐地址明细，部分失败也是 200（success=false）
+{
+  "success": false,
+  "sent": 1,
+  "failed": 1,
+  "results": [
+    { "receiver": "2966579796@qq.com", "success": true,  "error_code": null, "error": null },
+    { "receiver": "user2@example.com",  "success": false, "error_code": "authentication_failed", "error": null }
+  ],
+  "remembered": ["2966579796@qq.com", "user2@example.com"],
+  "record_id": 123,
+  "stock_code": "600519",
+  "report_title": "贵州茅台(600519)"
+}
+```
+
+校验口径（都是 4xx，不会真的发信）：
+
+| 场景 | 状态码 | `error` |
+| --- | --- | --- |
+| `EMAIL_RECEIVERS` 为空 | 400 | `no_receivers` |
+| `receivers` 为空数组 | 422 | `validation_error` |
+| 地址格式非法 / 不在 `EMAIL_RECEIVERS` 里 | 400 | `invalid_receivers`（`detail` 里逐条给 `invalid_format` / `not_configured`） |
+| 缺 `EMAIL_SENDER` / `EMAIL_PASSWORD` | 400 | `email_not_configured` |
+| `record_id` 与 `stock_code` 都没给 | 400 | `missing_target` |
+| 报告不存在 | 404 | `report_not_found` |
+
+实现细节：
+
+- **逐地址独立发送**：为了让确认页能说清"哪个地址失败"，后端对每个收件人各发一封（同一份报告正文），因此 N 个地址会建立 N 次 SMTP 会话；全部成功才是 `success=true`。
+- **记忆落点**：数据库同目录下的 `email_receiver_selection.json`（默认 `./data/`，与 SQLite 同目录，随 `DATABASE_PATH` 变化），内容为 `{"receivers": [...], "remembered_at": "..."}`，原子写入；**不写 `.env`**，也不改 `EMAIL_RECEIVERS`。文件损坏时按"没有记住过"处理，只留一条英文 warning。
+- **报告正文**：取 `HistoryService.get_markdown_report()` 生成的 Markdown（与推送通知同源），再用既有 Markdown→HTML 管线转成邮件正文。
+- 运行时日志全部英文（`Remembered email receiver selection ...` 等），用户可见文案在 Web 侧走 i18n。
+
 ### 每日投资总结邮件
 
 在已有邮件渠道之上，增加一个「每天定时发一封总结」的能力。它不是把原始分析报告原样转发，而是把本地数据重新组织成四段：

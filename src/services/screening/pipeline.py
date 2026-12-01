@@ -47,6 +47,16 @@ from src.services.screening.strategy import load_all_strategies
 
 logger = logging.getLogger(__name__)
 
+# Reason codes the web client already translates into a human sentence. Anything
+# else is reported as an unusable model answer instead of leaking a stack trace.
+_PUBLIC_RANKING_FAILURE_CODES = frozenset({"timeout", "call_failed"})
+
+
+def _public_ranking_failure_code(reason: str) -> str:
+    """Map an internal ranking failure reason to a user-facing reason code."""
+    code = str(reason or "").strip().lower()
+    return code if code in _PUBLIC_RANKING_FAILURE_CODES else "invalid_response"
+
 
 def screen(
     strategy: str,
@@ -437,17 +447,29 @@ def screen(
         llm_selection_logic = llm_result.selection_logic
         llm_portfolio_risk = llm_result.portfolio_risk
         llm_coverage = llm_result.coverage
-        llm_parse_errors = llm_result.errors
         llm_model_used = getattr(llm_result, "model_used", "")
         llm_attempted_models = list(getattr(llm_result, "attempted_models", None) or [])
         llm_failure_reason = getattr(llm_result, "failure_reason", "")
         llm_ranked = llm_result.ranked
+        # Per-model parse diagnostics ("no_json_found", "json_repaired:...") are
+        # technical: the ranker logs them in English, and the web client would
+        # render a raw code here. One translatable reason code is enough for the
+        # user-facing notice list.
+        llm_parse_errors = []
         if not llm_ranked:
             picks = llm_fallback_picks
-            degradation.append("LLM ranking failed: fell back to screen_score")
+            degradation.append(f"LLM ranking failed: {_public_ranking_failure_code(llm_failure_reason)}")
             for i, p in enumerate(picks):
                 p.rank = i + 1
                 p.final_score = p.screen_score
+            logger.warning(
+                "Screening rerank fell back to deterministic factor scores: reason=%s "
+                "models=%s coverage=%.2f diagnostics=%s",
+                llm_failure_reason or "unknown",
+                llm_attempted_models,
+                float(llm_coverage or 0.0),
+                list(getattr(llm_result, "errors", None) or []),
+            )
     else:
         if use_llm and not config.has_llm_config():
             degradation.append("LLM ranking skipped: no LLM config")

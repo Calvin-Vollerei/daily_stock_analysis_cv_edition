@@ -16,6 +16,7 @@ import { Card } from '../common';
 import { Tooltip } from '../common/Tooltip';
 import { ReportMarkdownBody } from './ReportMarkdownBody';
 import { ShareImageButton } from './ShareImageButton';
+import { EmailSendButton } from './EmailSendButton';
 
 interface MarketReviewReportViewProps {
   report?: AnalysisReport;
@@ -683,6 +684,11 @@ export const MarketReviewReportView: React.FC<MarketReviewReportViewProps> = ({
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
+            <EmailSendButton
+              recordId={recordId}
+              stockCode={meta?.stockCode}
+              reportTitle={displayTitle}
+            />
             <ShareImageButton
               recordId={recordId}
               reportTitle={displayTitle}

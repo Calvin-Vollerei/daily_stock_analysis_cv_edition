@@ -466,7 +466,9 @@ def test_pipeline_uses_ranker_success_flag_instead_of_partial_llm_scores(monkeyp
     assert result.llm_ranked is False
     assert result.picks[0].llm_score is None
     assert result.picks[0].final_score == result.picks[0].screen_score
-    assert "LLM ranking failed: fell back to screen_score" in result.degradation
+    # One translatable reason code; the raw provider diagnostics stay in the log.
+    assert "LLM ranking failed: invalid_response" in result.degradation
+    assert result.llm_parse_errors == []
 
 
 def test_default_scorecard_scores_full_pool_before_seeded_rotation(monkeypatch) -> None:
@@ -647,7 +649,9 @@ def test_snapshot_schema_mismatch_counts_toward_source_circuit_breaker(
 
     assert calls == ["efinance"]
     assert result.attrs["snapshot_source"] == "efinance"
-    assert "temporarily disabled" in result.attrs["source_errors"][0]
+    # A source that is already known to be disabled must not repeat its notice on
+    # every run; the breaker state asserted above is the authoritative signal.
+    assert result.attrs["source_errors"] == []
 
 
 def test_sina_snapshot_uses_timeout_wrapper(monkeypatch) -> None:

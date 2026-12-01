@@ -7,11 +7,15 @@ import copy
 import json
 import logging
 import os
+import re
 from dataclasses import dataclass
 
 from src.config import apply_litellm_api_surface
 from src.llm.errors import call_litellm_with_param_recovery
-from src.llm.generation_params import apply_litellm_generation_params
+from src.llm.generation_params import (
+    apply_litellm_generation_params,
+    resolve_litellm_structured_thinking_body,
+)
 from src.services.screening.models import Pick
 from src.services.screening.normalize import (
     bounded_float as _bounded_float,
@@ -29,6 +33,24 @@ def _normalize_code(value: object) -> str:
 logger = logging.getLogger(__name__)
 _DEFAULT_RANKING_PROMPT_MAX_CHARS = 24_000
 _PROMPT_TRIM_MARKER = "[prompt_trimmed]"
+_JSON_FENCE_PATTERN = re.compile(r"```(?:json|JSON)?\s*(.*?)```", re.DOTALL)
+
+# Completion budget for the L2 ranking call. A hidden-reasoning model spends the
+# same ``max_tokens`` allotment on reasoning and on the JSON answer, so a fixed
+# budget truncates the answer and the whole rerank silently degrades to factor
+# scores. Measured on the repository's live DeepSeek channel (deepseek-flash,
+# 12 candidates): reasoning consumed 1628 of 2048 completion tokens and content
+# stopped mid-JSON at finish_reason=length. Measured full answers: ~240 output
+# tokens per candidate without reasoning, ~300 with it. ``LLM_MAX_TOKENS`` is
+# therefore treated as a floor and only raised when the candidate count needs
+# more room; the configured value always wins when it is already larger.
+_RANKING_OUTPUT_TOKENS_BASE = 700
+_RANKING_OUTPUT_TOKENS_PER_CANDIDATE = 240
+_RANKING_REASONING_HEADROOM_TOKENS = 2048
+_RANKING_MAX_TOKEN_CEILING = 8192
+# A recovered (truncated) ranking item is only kept when it carries ranking
+# evidence; a bare ``{"code": ...}`` fragment must not count toward coverage.
+_RANKING_ITEM_EVIDENCE_FIELDS = ("llm_score", "confidence", "reason", "thesis", "risk", "sector", "theme")
 _RANKING_RETRY_INSTRUCTIONS = (
     "\n\n上一次输出没有满足结构化覆盖率要求。"
     "请重新返回严格 JSON，并覆盖尽可能多的候选代码。"
@@ -50,6 +72,27 @@ class RankingParseResult:
     market_view: str = ""
     selection_logic: str = ""
     portfolio_risk: str = ""
+
+
+@dataclass
+class LLMCompletion:
+    """One provider answer plus the metadata needed to diagnose it.
+
+    ``finish_reason`` and the usage counters are the only way to tell an empty
+    answer apart from an answer cut off by ``max_tokens``; keeping them next to
+    the text lets the ranker report (and retry) the real failure instead of a
+    bare ``empty_response``.
+    """
+
+    text: str = ""
+    finish_reason: str = ""
+    model: str = ""
+    completion_tokens: int | None = None
+    reasoning_tokens: int | None = None
+
+    @property
+    def truncated(self) -> bool:
+        return (self.finish_reason or "").strip().lower() == "length"
 
 
 @dataclass
@@ -167,38 +210,74 @@ def rank_candidates_with_metadata(
     for candidate_model in model_chain:
         attempted_models.append(candidate_model)
         model_errors: list[str] = []
+        token_budget = _resolve_ranking_max_tokens(
+            max_tokens,
+            len(candidates),
+            thinking_disabled=_ranking_thinking_body(candidate_model) is not None,
+        )
+
+        def call_once(request_prompt: str, budget: int) -> tuple[str, LLMCompletion]:
+            """Send one request and return its text plus diagnostics."""
+            diagnostics: list[LLMCompletion] = []
+            # Keep transport/provider retries scoped to one model here. A
+            # syntactically successful but unusable response must also advance
+            # to the configured fallback model chain.
+            text = _call_llm(
+                request_prompt,
+                llm_api_key,
+                candidate_model,
+                llm_base_url,
+                fallback_models=[],
+                temperature=temperature,
+                json_mode=json_mode,
+                silent=silent,
+                channels=channels or [],
+                config_path=config_path,
+                timeout_sec=timeout_sec,
+                max_tokens=budget,
+                diagnostics=diagnostics,
+            )
+            completion = diagnostics[-1] if diagnostics else LLMCompletion(text=text)
+            return text, completion
+
         for attempt in range(max_retries + 1):
             attempt_prompt = prompt
             if attempt:
                 attempt_prompt += _RANKING_RETRY_INSTRUCTIONS
             try:
-                # Keep transport/provider retries scoped to one model here. A
-                # syntactically successful but unusable response must also
-                # advance to the configured fallback model chain.
-                response = _call_llm(
-                    attempt_prompt,
-                    llm_api_key,
-                    candidate_model,
-                    llm_base_url,
-                    fallback_models=[],
-                    temperature=temperature,
-                    json_mode=json_mode,
-                    silent=silent,
-                    channels=channels or [],
-                    config_path=config_path,
-                    timeout_sec=timeout_sec,
-                    max_tokens=max_tokens,
-                )
+                response, completion = call_once(attempt_prompt, token_budget)
             except Exception as exc:
                 failure_reason = "timeout" if _is_timeout_error(exc) else "call_failed"
                 model_errors.append(f"{failure_reason}:{exc.__class__.__name__}")
                 break
 
-            parsed = _parse_ranking_response_detail(response, candidates)
+            # The answer ran into the completion cap: raise the budget once
+            # instead of silently falling back to factor scores.
+            if completion.truncated and token_budget < _RANKING_MAX_TOKEN_CEILING:
+                escalated = min(token_budget * 2, _RANKING_MAX_TOKEN_CEILING)
+                logger.warning(
+                    "LLM ranking model=%s hit max_tokens=%d (finish_reason=length, "
+                    "completion_tokens=%s, reasoning_tokens=%s); retrying with max_tokens=%d",
+                    candidate_model,
+                    token_budget,
+                    completion.completion_tokens,
+                    completion.reasoning_tokens,
+                    escalated,
+                )
+                token_budget = escalated
+                try:
+                    response, completion = call_once(attempt_prompt, token_budget)
+                except Exception as exc:
+                    failure_reason = "timeout" if _is_timeout_error(exc) else "call_failed"
+                    model_errors.append(f"{failure_reason}:{exc.__class__.__name__}")
+                    break
+
+            parsed = _parse_ranking_response_detail(response, candidates, completion=completion)
             last_coverage = parsed.coverage
             model_errors.extend(parsed.errors)
             if parsed.coverage < min_coverage:
                 failure_reason = "invalid_response"
+                _log_unusable_ranking(candidate_model, completion, parsed, token_budget)
                 continue
 
             ranked = parsed.picks
@@ -243,6 +322,58 @@ def rank_candidates_with_metadata(
         errors=_dedupe(all_errors),
         attempted_models=attempted_models,
         failure_reason=failure_reason,
+    )
+
+
+def _ranking_thinking_body(model: str) -> dict[str, object] | None:
+    """Return the non-thinking request body for a bounded JSON ranking call."""
+    return resolve_litellm_structured_thinking_body(model)
+
+
+def _resolve_ranking_max_tokens(
+    configured: int | None,
+    candidate_count: int,
+    *,
+    thinking_disabled: bool,
+) -> int:
+    """Return the completion budget actually sent for one ranking request.
+
+    The configured ``LLM_MAX_TOKENS`` is a floor, not a hard cap: when it is too
+    small for the shortlist the provider stops at ``finish_reason=length`` and
+    the whole rerank degrades to factor scores. A larger explicit configuration
+    is never lowered.
+    """
+    need = _RANKING_OUTPUT_TOKENS_BASE + _RANKING_OUTPUT_TOKENS_PER_CANDIDATE * max(int(candidate_count), 1)
+    if not thinking_disabled:
+        need += _RANKING_REASONING_HEADROOM_TOKENS
+    try:
+        configured_tokens = int(configured or 0)
+    except (TypeError, ValueError):
+        configured_tokens = 0
+    if configured_tokens > _RANKING_MAX_TOKEN_CEILING:
+        return configured_tokens
+    return min(max(configured_tokens, need), _RANKING_MAX_TOKEN_CEILING)
+
+
+def _log_unusable_ranking(
+    model: str,
+    completion: LLMCompletion,
+    parsed: RankingParseResult,
+    token_budget: int,
+) -> None:
+    """Log why an answer could not be used instead of failing silently."""
+    logger.warning(
+        "LLM ranking model=%s produced no usable ranking: finish_reason=%s "
+        "content_chars=%d completion_tokens=%s reasoning_tokens=%s max_tokens=%d "
+        "coverage=%.2f errors=%s",
+        model,
+        completion.finish_reason or "unknown",
+        len(completion.text or ""),
+        completion.completion_tokens,
+        completion.reasoning_tokens,
+        token_budget,
+        parsed.coverage,
+        parsed.errors,
     )
 
 
@@ -575,8 +706,14 @@ def _call_llm(
     config_path: str = "",
     timeout_sec: float = 60.0,
     max_tokens: int | None = 2048,
+    diagnostics: list[LLMCompletion] | None = None,
 ) -> str:
-    """Call LLM via litellm with fallback models and channel configs."""
+    """Call LLM via litellm with fallback models and channel configs.
+
+    ``diagnostics`` receives the :class:`LLMCompletion` of the accepted answer
+    (finish_reason plus usage) so the caller can distinguish an empty answer
+    from one cut off by ``max_tokens``.
+    """
     import litellm
 
     if silent:
@@ -590,7 +727,7 @@ def _call_llm(
     last_error: Exception | None = None
 
     if config_path:
-        router_result = _call_litellm_router(
+        router_completion = _call_litellm_router(
             litellm,
             config_path=config_path,
             model_chain=model_chain,
@@ -600,8 +737,10 @@ def _call_llm(
             timeout_sec=timeout_sec,
             max_tokens=max_tokens,
         )
-        if router_result is not None:
-            return router_result
+        if router_completion is not None:
+            if diagnostics is not None:
+                diagnostics.append(router_completion)
+            return router_completion.text
 
     for candidate_model in model_chain:
         for kwargs in _build_litellm_attempts(
@@ -617,6 +756,9 @@ def _call_llm(
                 kwargs["max_tokens"] = int(max_tokens)
             if json_mode:
                 kwargs["response_format"] = {"type": "json_object"}
+            thinking_body = _ranking_thinking_body(candidate_model)
+            if thinking_body:
+                kwargs["extra_body"] = thinking_body
             kwargs = _apply_screening_litellm_generation_params(
                 kwargs,
                 model=candidate_model,
@@ -628,7 +770,10 @@ def _call_llm(
                     model=candidate_model,
                     call_kwargs=kwargs,
                 )
-                return _extract_completion_text(response)
+                completion = _completion_from_response(response, model=candidate_model)
+                if diagnostics is not None:
+                    diagnostics.append(completion)
+                return completion.text
             except Exception as exc:
                 last_error = exc
                 if _is_timeout_error(exc):
@@ -638,6 +783,51 @@ def _call_llm(
     if last_error is not None:
         raise last_error
     raise RuntimeError("No LLM model configured")
+
+
+def _completion_from_response(response: object, *, model: str = "") -> LLMCompletion:
+    """Return the answer text together with the provider's finish/usage metadata."""
+    text = _extract_completion_text(response)
+    choice = _first_choice(response)
+    usage = _object_field(response, "usage")
+    details = _object_field(usage, "completion_tokens_details")
+    return LLMCompletion(
+        text=text,
+        finish_reason=str(_object_field(choice, "finish_reason") or ""),
+        model=model,
+        completion_tokens=_optional_int(_object_field(usage, "completion_tokens")),
+        reasoning_tokens=_optional_int(_object_field(details, "reasoning_tokens")),
+    )
+
+
+def _first_choice(response: object) -> object | None:
+    choices = response.get("choices") if isinstance(response, dict) else getattr(response, "choices", None)
+    if not choices:
+        return None
+    try:
+        return choices[0]
+    except (IndexError, KeyError, TypeError):
+        return None
+
+
+def _object_field(owner: object | None, name: str) -> object | None:
+    """Read one field from a dict, a provider object, or its ``model_extra``."""
+    if owner is None:
+        return None
+    if isinstance(owner, dict):
+        return owner.get(name)
+    value = getattr(owner, name, None)
+    if value is not None:
+        return value
+    extra = getattr(owner, "model_extra", None)
+    return extra.get(name) if isinstance(extra, dict) else None
+
+
+def _optional_int(value: object | None) -> int | None:
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
 
 
 def _extract_completion_text(response: object) -> str:
@@ -743,18 +933,32 @@ def _parse_ranking_response(response: str, candidates: list[Pick]) -> list[Pick]
     return _parse_ranking_response_detail(response, candidates).picks
 
 
-def _parse_ranking_response_detail(response: str, candidates: list[Pick]) -> RankingParseResult:
+def _parse_ranking_response_detail(
+    response: str,
+    candidates: list[Pick],
+    *,
+    completion: LLMCompletion | None = None,
+) -> RankingParseResult:
     """Parse LLM response and return diagnostics."""
     errors: list[str] = []
     if not response or not response.strip():
         errors.append("empty_response")
-        logger.warning("Empty LLM ranking response")
+        logger.warning(
+            "Empty LLM ranking response: finish_reason=%s completion_tokens=%s reasoning_tokens=%s",
+            (completion.finish_reason if completion else "") or "unknown",
+            completion.completion_tokens if completion else None,
+            completion.reasoning_tokens if completion else None,
+        )
         return RankingParseResult(candidates, 0.0, errors)
 
     parsed = _extract_ranking_json(response, errors)
     if parsed is None:
         errors.append("no_json_found")
-        logger.warning("No JSON object or array found in LLM response")
+        logger.warning(
+            "No JSON object or array found in LLM response: finish_reason=%s content_chars=%d",
+            (completion.finish_reason if completion else "") or "unknown",
+            len(response),
+        )
         return RankingParseResult(candidates, 0.0, errors)
     if isinstance(parsed, dict):
         items = parsed.get("ranked", [])
@@ -887,7 +1091,129 @@ def _extract_ranking_json(response: str, errors: list[str]):
     partial = _extract_partial_ranking_array(response, errors)
     if partial is not None:
         return partial
+
+    # An answer cut off at max_tokens never forms a balanced document, so the
+    # balanced scan above cannot see it. Recover the complete items instead of
+    # discarding an almost-complete ranking.
+    truncated = _extract_truncated_ranking_json(response, errors)
+    if truncated is not None:
+        return truncated
     return None
+
+
+def _extract_truncated_ranking_json(response: str, errors: list[str]):
+    """Close a ranking document that a ``max_tokens`` cut left unbalanced.
+
+    The cut usually lands inside the last candidate's text. Closing the document
+    at the last complete item keeps every fully emitted candidate, and the
+    caller's coverage guard still decides whether that subset is usable.
+    """
+    cleaned = _JSON_FENCE_PATTERN.sub(lambda match: match.group(1), response or "")
+    starts = [index for index in (cleaned.find("{"), cleaned.find("[")) if index >= 0]
+    if not starts:
+        return None
+    body = cleaned[min(starts):]
+    for cut in reversed(_json_cut_points(body)[-200:]):
+        candidate = _close_json_document(body[:cut])
+        if candidate is None:
+            continue
+        try:
+            parsed = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if _looks_like_ranking_payload(parsed):
+            parsed = _drop_unscored_truncated_items(parsed)
+            if parsed is None:
+                continue
+            errors.append("json_repaired:truncated")
+            logger.warning(
+                "Recovered truncated LLM ranking JSON: kept %d of %d chars",
+                cut,
+                len(body),
+            )
+            return parsed
+    return None
+
+
+def _drop_unscored_truncated_items(payload: object):
+    """Drop the half-written last item a truncation leaves behind.
+
+    Keeping a ``{"code": ...}``-only item would count toward coverage while
+    carrying no ranking evidence, so only items with at least one scoring field
+    survive.
+    """
+    if not isinstance(payload, dict):
+        return payload
+    items = payload.get("ranked")
+    if not isinstance(items, list):
+        return payload
+    scored = [
+        item
+        for item in items
+        if isinstance(item, dict) and any(field in item for field in _RANKING_ITEM_EVIDENCE_FIELDS)
+    ]
+    if len(scored) == len(items):
+        return payload
+    if not scored:
+        return None
+    updated = dict(payload)
+    updated["ranked"] = scored
+    return updated
+
+
+def _json_cut_points(text: str) -> list[int]:
+    """Return offsets where a JSON document can be closed cleanly."""
+    points: list[int] = []
+    in_string = False
+    escaped = False
+    for index, char in enumerate(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+                points.append(index + 1)
+            continue
+        if char == '"':
+            in_string = True
+        elif char in ("}", "]"):
+            points.append(index + 1)
+    return points
+
+
+def _close_json_document(prefix: str) -> str | None:
+    """Append the brackets required to close ``prefix`` as a JSON document."""
+    stack: list[str] = []
+    in_string = False
+    escaped = False
+    for char in prefix:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == "{":
+            stack.append("}")
+        elif char == "[":
+            stack.append("]")
+        elif char in ("}", "]"):
+            if not stack or stack.pop() != char:
+                return None
+    if in_string or not stack:
+        return None
+    trimmed = prefix.rstrip()
+    while trimmed.endswith((",", ":")):
+        trimmed = trimmed[:-1].rstrip()
+    if not trimmed:
+        return None
+    return trimmed + "".join(reversed(stack))
 
 
 def _looks_like_ranking_payload(value: object) -> bool:
@@ -900,10 +1226,8 @@ def _looks_like_ranking_payload(value: object) -> bool:
 
 def _iter_json_payloads(response: str):
     """Yield likely JSON payload substrings in priority order."""
-    import re
-
     yielded: set[str] = set()
-    fence_pattern = re.compile(r"```(?:json|JSON)?\s*(.*?)```", re.DOTALL)
+    fence_pattern = _JSON_FENCE_PATTERN
     for match in fence_pattern.finditer(response):
         payload = match.group(1).strip()
         if payload and payload not in yielded:
@@ -979,7 +1303,7 @@ def _call_litellm_router(
     json_mode: bool,
     timeout_sec: float,
     max_tokens: int | None = 2048,
-) -> str | None:
+) -> LLMCompletion | None:
     try:
         import yaml
 
@@ -1000,6 +1324,9 @@ def _call_litellm_router(
                 kwargs["max_tokens"] = int(max_tokens)
             if json_mode:
                 kwargs["response_format"] = {"type": "json_object"}
+            thinking_body = _ranking_thinking_body(model)
+            if thinking_body:
+                kwargs["extra_body"] = thinking_body
             kwargs = _apply_screening_litellm_generation_params(
                 kwargs,
                 model=model,
@@ -1013,7 +1340,7 @@ def _call_litellm_router(
                     call_kwargs=kwargs,
                     model_list=model_list,
                 )
-                return _extract_completion_text(response)
+                return _completion_from_response(response, model=model)
             except Exception:
                 raise
     except Exception as exc:

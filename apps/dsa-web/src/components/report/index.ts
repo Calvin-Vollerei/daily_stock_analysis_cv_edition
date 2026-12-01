@@ -11,3 +11,5 @@ export * from './ReportMarkdown';
 export * from './ReportMarkdownBody';
 export * from './MarketReviewReportView';
 export * from './ShareImageButton';
+export * from './EmailSendButton';
+export * from './EmailSendDialog';
