@@ -64,8 +64,22 @@ export type PositionPriceAssessment = {
 
 /** T-1 收盘价属于正常状态；落后 ≥2 个交易日才算真的没刷新。 */
 const MAX_DAILY_CLOSE_LAG_BUSINESS_DAYS = 1;
+/**
+ * 场外基金按净值披露（T+1 晚间更新），理财常见按日或按周披露。
+ * 用同一个 T-1 阈值判它们，会把「本来就还没披露」误报成「没刷新」。
+ */
+const MAX_FUND_LAG_BUSINESS_DAYS = 3;
+const MAX_WEALTH_PRODUCT_LAG_BUSINESS_DAYS = 8;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const MAX_LAG_SCAN_DAYS = 400;
+
+/** 按标的类型给出可接受的落后交易日数。 */
+function maxLagBusinessDaysFor(row: PortfolioPositionItem): number {
+  const symbol = (row.symbol ?? '').trim().toUpperCase();
+  if (symbol.startsWith('WMP_')) return MAX_WEALTH_PRODUCT_LAG_BUSINESS_DAYS;
+  if (/^\d{6}$/.test(symbol)) return MAX_FUND_LAG_BUSINESS_DAYS;
+  return MAX_DAILY_CLOSE_LAG_BUSINESS_DAYS;
+}
 
 /**
  * 把 `YYYY-MM-DD` 解析成 UTC 零点时间戳。
@@ -144,7 +158,7 @@ export function assessPositionPrice(
 
   const lagBusinessDays = countBusinessDays(fromMs, toMs);
   return {
-    status: lagBusinessDays <= MAX_DAILY_CLOSE_LAG_BUSINESS_DAYS ? 'daily_close' : 'stale',
+    status: lagBusinessDays <= maxLagBusinessDaysFor(row) ? 'daily_close' : 'stale',
     priceDate,
     lagBusinessDays,
   };

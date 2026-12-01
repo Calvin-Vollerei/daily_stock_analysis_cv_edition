@@ -112,6 +112,22 @@ def _child_env() -> dict:
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
+    # The sync scripts only talk to domestic endpoints (THS, ICBC, HZBank, Huaxia,
+    # Eastmoney) plus DoH by IP. Routing them through an HTTP proxy is always wrong:
+    # a configured-but-unreachable proxy turned every bank request into ProxyError and
+    # the whole refresh silently kept yesterday's prices, so the sync child never sees
+    # proxy settings at all.
+    for key in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ):
+        env.pop(key, None)
+    env["NO_PROXY"] = "*"
+    env["no_proxy"] = "*"
     try:
         from src.config import get_config
 
