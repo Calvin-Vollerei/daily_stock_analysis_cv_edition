@@ -53,7 +53,10 @@ from src.llm.hermes import (
     route_has_hermes,
     sanitize_hermes_error_text,
 )
-from src.llm.generation_params import apply_litellm_generation_params
+from src.llm.generation_params import (
+    apply_litellm_generation_params,
+    resolve_litellm_structured_thinking_body,
+)
 from src.llm.errors import call_litellm_with_param_recovery
 from src.llm.backend_registry import (
     LOCAL_CLI_GENERATION_BACKEND_IDS,
@@ -334,6 +337,35 @@ def _stream_fallback_backoff(attempt_index: int) -> float:
     if delay > 0:
         time.sleep(delay)
     return delay
+
+
+#: Completion budget for the dashboard JSON analysis reply. Measured on the
+#: repository's live DeepSeek channel: the deepseek-flash route answered a full
+#: dashboard in ~5.6k chars (~4k completion tokens); hidden reasoning previously
+#: consumed the rest of the budget and truncated the JSON at finish_reason=length.
+_ANALYSIS_BASE_MAX_OUTPUT_TOKENS = 8192
+_ANALYSIS_TRUNCATION_RETRY_MAX_OUTPUT_TOKENS = 16384
+
+#: Dashboard fields that are advisory: a missing value is recorded and filled with
+#: a placeholder, but it must not consume the integrity-retry budget (the report can
+#: still render). Core fields (score / advice / summary / conclusion / risks / stop
+#: loss) stay blocking, so a genuinely broken reply is still rejected.
+_ADVISORY_INTEGRITY_FIELD_PREFIXES = ("dashboard.phase_decision.",)
+
+
+def is_advisory_integrity_field(field_name: str) -> bool:
+    """Return True when a missing integrity field is advisory rather than blocking."""
+    text = str(field_name or "")
+    return any(text.startswith(prefix) for prefix in _ADVISORY_INTEGRITY_FIELD_PREFIXES)
+
+
+def split_integrity_missing(missing_fields: List[str]) -> Tuple[List[str], List[str]]:
+    """Split missing integrity fields into ``(blocking, advisory)`` lists."""
+    blocking: List[str] = []
+    advisory: List[str] = []
+    for field in missing_fields or []:
+        (advisory if is_advisory_integrity_field(field) else blocking).append(field)
+    return blocking, advisory
 
 
 class _AllModelsFailedError(Exception):
@@ -3747,6 +3779,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         """Consume a LiteLLM stream into a single text payload."""
         chunks: List[str] = []
         usage: Dict[str, Any] = {}
+        finish_reason = ""
         response_model = ""
         response_provider = provider
         model_list = getattr(self._get_runtime_config(), "llm_model_list", [])
@@ -3763,6 +3796,9 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 )
                 response_model = chunk_model or response_model
                 response_provider = chunk_provider or response_provider
+                chunk_finish_reason = self._extract_finish_reason(chunk)
+                if chunk_finish_reason:
+                    finish_reason = chunk_finish_reason
                 chunk_usage = extract_usage_payload(chunk)
                 normalized_usage = self._normalize_usage(
                     chunk_usage,
@@ -3801,7 +3837,22 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             usage["response_model"] = response_model
         if response_provider:
             usage["provider"] = response_provider
+        if finish_reason:
+            usage["finish_reason"] = finish_reason
         return response_text, usage
+
+    def _extract_finish_reason(self, chunk_or_response: Any) -> str:
+        """Extract ``choices[0].finish_reason`` from a LiteLLM chunk or completion."""
+        try:
+            choices = self._get_response_field(chunk_or_response, "choices")
+            if not choices:
+                return ""
+            value = self._get_response_field(choices[0], "finish_reason")
+        except Exception:
+            return ""
+        if not isinstance(value, str):
+            return ""
+        return value.strip()
 
     def _get_generation_backend(self, backend_id: Optional[str] = None) -> GenerationBackend:
         """Return the configured generation backend."""
@@ -4038,6 +4089,18 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 }
                 if requested_timeout not in (None, ""):
                     call_kwargs["timeout"] = requested_timeout
+                if generation_config.get("structured_json"):
+                    # Bounded JSON tasks cannot afford hidden reasoning: it is billed
+                    # against the same max_tokens budget as the answer and truncates
+                    # the JSON (finish_reason=length). Only models measured to think
+                    # by default and to honour the explicit switch are affected here.
+                    structured_thinking_body = resolve_litellm_structured_thinking_body(
+                        model,
+                        model_list=recovery_model_list,
+                        request_overrides=call_kwargs,
+                    )
+                    if structured_thinking_body:
+                        extra = {**(extra or {}), **structured_thinking_body}
                 uses_router = (
                     (use_channel_router and self._router and model in router_model_names)
                     or (self._router and model == config.litellm_model and not use_channel_router)
@@ -4193,6 +4256,9 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                         provider=response_provider or usage_provider,
                         messages=usage_messages,
                     )
+                    response_finish_reason = self._extract_finish_reason(response)
+                    if response_finish_reason:
+                        usage["finish_reason"] = response_finish_reason
                     if response_provider or usage_provider:
                         usage["provider"] = response_provider or usage_provider
                     if audit_context is not None:
@@ -4538,7 +4604,10 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             # 设置生成配置
             generation_config = {
                 "temperature": config.llm_temperature,
-                "max_output_tokens": 8192,
+                "max_output_tokens": _ANALYSIS_BASE_MAX_OUTPUT_TOKENS,
+                # The dashboard response is one JSON document: hidden reasoning must
+                # not be billed against the same completion budget (see #<ticket>).
+                "structured_json": True,
             }
 
             logger.info(f"[LLM Call] Calling {model_name}...")
@@ -4547,6 +4616,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             # 使用 litellm 调用（支持完整性校验重试）
             current_prompt = prompt
             retry_count = 0
+            truncation_retry_used = False
             max_retries = config.report_integrity_retry if config.report_integrity_enabled else 0
 
             while True:
@@ -4583,6 +4653,42 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                     f"[LLM Response] {result_model} succeeded, "
                     f"elapsed {elapsed:.2f}s, length {len(response_text)} chars"
                 )
+                finish_reason = str(llm_usage.get("finish_reason") or "unknown")
+                # Forensics: a JSON reply that fails validation is almost always a
+                # truncated reply. Record the budget/usage numbers and a raw prefix
+                # at INFO so the next incident is diagnosable from the log alone.
+                logger.info(
+                    "[LLM Finish] model=%s finish_reason=%s prompt_tokens=%s completion_tokens=%s "
+                    "total_tokens=%s max_tokens=%s length=%d",
+                    result_model,
+                    finish_reason,
+                    llm_usage.get("prompt_tokens"),
+                    llm_usage.get("completion_tokens"),
+                    llm_usage.get("total_tokens"),
+                    generation_config.get("max_output_tokens"),
+                    len(response_text),
+                )
+                if finish_reason == "length":
+                    if backend_id in LOCAL_CLI_GENERATION_BACKEND_IDS:
+                        raw_prefix = redact_diagnostic_text(response_text, limit=2000)
+                    else:
+                        raw_prefix = redact_diagnostic_text(response_text, limit=2000)
+                    logger.warning(
+                        "[LLM Truncated] model=%s finish_reason=length, response stopped at the "
+                        "max_tokens budget; first 2000 chars: %s",
+                        result_model,
+                        raw_prefix,
+                    )
+                    if not truncation_retry_used:
+                        truncation_retry_used = True
+                        generation_config = dict(generation_config)
+                        generation_config["max_output_tokens"] = _ANALYSIS_TRUNCATION_RETRY_MAX_OUTPUT_TOKENS
+                        logger.warning(
+                            "[LLM Truncated] retrying once with max_tokens=%d",
+                            generation_config["max_output_tokens"],
+                        )
+                        _emit_progress(94, f"{name}：响应被截断，正在提高输出预算重试")
+                        continue
                 if backend_id in LOCAL_CLI_GENERATION_BACKEND_IDS:
                     response_preview = redact_diagnostic_text(response_text, limit=300)
                 else:
@@ -4616,17 +4722,26 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 )
                 if pass_integrity:
                     break
+                blocking_fields, advisory_fields = split_integrity_missing(missing_fields)
+                if not blocking_fields:
+                    # Advisory fields never block a report the user can still read.
+                    self._apply_placeholder_fill(result, advisory_fields)
+                    logger.info(
+                        "[LLM Integrity] Only advisory fields missing %s, filled with placeholders (non-blocking)",
+                        advisory_fields,
+                    )
+                    break
                 if retry_count < max_retries:
                     current_prompt = self._build_integrity_retry_prompt(
                         prompt,
                         response_text,
-                        missing_fields,
+                        blocking_fields,
                         report_language=report_language,
                     )
                     retry_count += 1
                     logger.info(
                         "[LLM Integrity] Missing required fields %s, completion retry #%d",
-                        missing_fields,
+                        blocking_fields,
                         retry_count,
                     )
                     retry_progress = min(99, 92 + retry_count * 2)

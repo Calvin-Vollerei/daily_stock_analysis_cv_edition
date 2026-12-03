@@ -826,6 +826,32 @@ class PortfolioRepository:
             cutoff_ordinal = as_of.toordinal() - lookback_days
             return [row for row in rows if row.snapshot_date.toordinal() >= cutoff_ordinal]
 
+    def list_trades_for_risk(
+        self,
+        *,
+        start_date: date,
+        as_of: date,
+        account_id: Optional[int] = None,
+    ) -> List[PortfolioTrade]:
+        """Load trades in ``[start_date, as_of]`` for the flow-adjusted drawdown series.
+
+        Drawdown needs trades only to tell an external cash flow apart from a
+        buy/sell: a trade moves cash into positions without changing equity.
+        """
+        with self.db.get_session() as session:
+            query = select(PortfolioTrade).where(
+                and_(
+                    PortfolioTrade.trade_date >= start_date,
+                    PortfolioTrade.trade_date <= as_of,
+                )
+            )
+            if account_id is not None:
+                query = query.where(PortfolioTrade.account_id == account_id)
+            rows = session.execute(
+                query.order_by(PortfolioTrade.trade_date.asc(), PortfolioTrade.account_id.asc())
+            ).scalars().all()
+            return list(rows)
+
     def list_cached_position_identities(
         self,
         *,

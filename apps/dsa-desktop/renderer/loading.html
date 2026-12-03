@@ -42,6 +42,10 @@
         padding: 30px 34px 26px;
         box-shadow: 0 30px 90px rgba(0, 0, 0, 0.55);
         backdrop-filter: blur(20px);
+        /* 自检条目拆细后行数变多：窗口被拉到最小高度时允许面板内部滚动，
+           不靠裁掉底部按钮来"适配"。正常窗口下不会出现滚动条。 */
+        max-height: calc(100vh - 24px);
+        overflow-y: auto;
       }
 
       /* ---------- 开屏页布局：左侧加载 / 右侧角色立绘 ----------
@@ -156,7 +160,12 @@
       .check.active { background: rgba(56, 189, 248, 0.07); }
       .check.pass .name { color: var(--text); }
       .check.fail { background: rgba(244, 63, 37, 0.07); }
-      .check.warn { background: rgba(245, 158, 11, 0.06); }
+      /* 黄灯不阻塞进入，但必须一眼看见：底色 + 左侧色条 + 名字提亮 */
+      .check.warn {
+        background: rgba(245, 158, 11, 0.1);
+        box-shadow: inset 3px 0 0 rgba(245, 158, 11, 0.65);
+      }
+      .check.warn .name { color: #fcd34d; }
 
       .icon {
         width: 18px;
@@ -201,7 +210,9 @@
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
-        max-width: 280px;
+        /* 细节行现在要带数字/原因（账户、持仓、快照日期、keyLoaded…），
+           给足宽度；超长时仍省略，并由 title 提供完整文本。 */
+        max-width: 340px;
       }
 
       .check.pass .detail { color: rgba(32, 172, 107, 0.82); }
@@ -517,6 +528,9 @@
         // 启动期的服务是逐步就绪的，给足重试窗口。
         // 总等待预算 ≈ 单次超时 × 重试次数，按最慢的启动器实测（约 60s）留够余量。
         const PROBE_TIMEOUT_MS = 2500;   // 单次请求超时
+        // 组合快照要现算估值（首次会去取行情），实测 0.4~2.5s，冷启动更慢，
+        // 所以单独给一个更宽的单次超时，避免"行情/持仓"两条在开屏就误判。
+        const SNAPSHOT_TIMEOUT_MS = 8000;
         const MAX_ATTEMPTS = 20;         // 每项最多探多少次
         const RETRY_DELAY_MS = 1500;     // 两次探测间隔
         // 服务全在跑时自检会瞬间完成，用户看不到过程。
@@ -525,28 +539,71 @@
         const HOLD_AFTER_PASS_MS = 3600; // 自检通过后停留多久再跳转（留足时间看清格言）
 
         // 必需项缺一不可；可选项只降级提示，不阻塞进入。
+        // 每条 probe 返回字符串（= pass）或 { status: "warn", detail }；
+        // 抛错 = 该条没探到：必需项 fail 阻塞，可选项降级成 warn 并写明原因。
+        // 数组顺序即依赖顺序：后端 → 配置 → 数据库 → 界面 → 行情 → 行业层 → 搜索桥 → 邮件 → 持仓同步。
+        const SNAPSHOT_URL = BACKEND + "/api/v1/portfolio/snapshot";
         const CHECKS = [
           {
             id: "backend",
             name: "后端服务",
-            endpoint: "127.0.0.1:" + BACKEND_PORT,
+            endpoint: "GET /api/health",
             required: true,
             probe: async () => {
+              const t0 = clock();
               const data = await getJson(BACKEND + "/api/health", PROBE_TIMEOUT_MS);
               if (!data || data.status !== "ok") throw new Error("健康检查未返回 ok");
-              return "已就绪";
+              return "已就绪 · 响应 " + Math.max(1, Math.round(clock() - t0)) + "ms";
+            },
+          },
+          {
+            // 配置缺失可以在主界面设置页补齐，卡在开屏页反而进不去，所以只给黄灯。
+            id: "config",
+            name: "配置加载",
+            endpoint: "GET /api/v1/system/config/setup/status",
+            required: false,
+            probe: async () => {
+              const data = await hint("配置接口", () =>
+                getJson(BACKEND + "/api/v1/system/config/setup/status", PROBE_TIMEOUT_MS)
+              );
+              const list = Array.isArray(data.checks) ? data.checks : [];
+              const requiredChecks = list.filter((c) => c && c.required);
+              const missing = Array.isArray(data.required_missing_keys) ? data.required_missing_keys : [];
+              if (!data.is_complete || missing.length) {
+                const names = missing
+                  .slice(0, 3)
+                  .map((key) => {
+                    const hit = list.find((c) => c && c.key === key);
+                    return (hit && hit.title) || key;
+                  })
+                  .join("、");
+                return warn("缺 " + Math.max(1, missing.length) + " 项必需配置" + (names ? "：" + names : ""));
+              }
+              return (
+                "必需项 " + requiredChecks.length + "/" + requiredChecks.length +
+                " 已配置 · 数据库路径可用"
+              );
             },
           },
           {
             id: "database",
             name: "数据库",
-            endpoint: "portfolio_accounts",
+            endpoint: "GET /api/v1/portfolio/accounts",
             required: true,
             probe: async () => {
               const data = await getJson(BACKEND + "/api/v1/portfolio/accounts", PROBE_TIMEOUT_MS);
               const list = Array.isArray(data) ? data : (data && data.accounts) || [];
               if (!Array.isArray(list)) throw new Error("账户接口返回格式异常");
-              return list.length > 0 ? list.length + " 个账户已加载" : "已连接（无账户）";
+              let detail = list.length + " 个账户";
+              // 持仓数与最新快照日期来自 snapshot；这条挂了不影响"账户可读"本身
+              try {
+                const snap = await sharedJson(SNAPSHOT_URL, SNAPSHOT_TIMEOUT_MS);
+                detail += " / " + countPositions(snap) + " 个持仓";
+                if (snap && snap.as_of) detail += " · 快照 " + String(snap.as_of).slice(0, 10);
+              } catch (_err) {
+                detail += " · 持仓/快照信息不可用";
+              }
+              return detail;
             },
           },
           {
@@ -556,53 +613,234 @@
             required: true,
             probe: async () => {
               const res = await fetchWithTimeout(BACKEND + "/", PROBE_TIMEOUT_MS);
-              if (!res.ok) throw new Error("HTTP " + res.status);
+              if (!res.ok) throw httpError(res.status);
               const html = await res.text();
               if (!html || html.length < 100) throw new Error("页面内容为空");
-              return "已就绪";
+              return "HTTP 200 · 首页 " + (html.length / 1024).toFixed(1) + " KB";
+            },
+          },
+          {
+            // 只看"有没有持仓价格"不够：要看到持仓的 price_date 是否落在最近交易日。
+            id: "market",
+            name: "行情数据源",
+            endpoint: "GET /api/v1/portfolio/snapshot",
+            required: false,
+            // 快照单次超时更宽，重试次数相应收窄，避免极端情况下开屏等太久
+            attempts: 6,
+            probe: async () => {
+              const snap = await hint("持仓快照", () => sharedJson(SNAPSHOT_URL, SNAPSHOT_TIMEOUT_MS));
+              const positions = flattenPositions(snap);
+              if (!positions.length) return warn("快照里没有持仓，无法校验行情");
+              const expected = latestTradingDay();
+              let fresh = 0;
+              let oldest = "";
+              positions.forEach((p) => {
+                const day = String((p && p.price_date) || "").slice(0, 10);
+                if (day && day >= expected) fresh += 1;
+                else if (day && (!oldest || day < oldest)) oldest = day;
+              });
+              const stale = positions.length - fresh;
+              if (!stale) return positions.length + " 个持仓行情均为最近交易日（" + expected + "）";
+              return warn(
+                stale + "/" + positions.length + " 个持仓行情滞后" +
+                  (oldest ? "（最旧 " + oldest + "）" : "（缺价格日期）")
+              );
             },
           },
           {
             id: "sector",
             name: "行业中间层",
-            endpoint: "127.0.0.1:8799",
+            endpoint: "GET :8799/healthz",
             required: false,
             probe: async () => {
-              const data = await getJson(SECTOR + "/healthz", PROBE_TIMEOUT_MS);
-              if (!data || data.ok !== true) throw new Error("healthz 未返回 ok");
-              const n = data.merged_positions;
-              return n ? "已就绪（" + n + " 个持仓）" : "已就绪";
+              let data = null;
+              try {
+                data = await getJson(SECTOR + "/healthz", PROBE_TIMEOUT_MS);
+              } catch (e) {
+                // 8799 只对 http://127.0.0.1:8000 / localhost:8000 放开跨域，
+                // 开屏页是 file://（Origin: null），读不到 JSON 是既有限制。
+                // 这时退化成"端口通不通"，把原因写清楚，别只甩一句 Failed to fetch。
+                if (!(await reachable(SECTOR + "/healthz"))) {
+                  throw new Error("行业层无响应（" + errText(e) + "）");
+                }
+                return warn("服务在线 · 跨域受限读不到 merged_positions");
+              }
+              if (!data || data.ok !== true) return warn("healthz 返回 ok=" + String(data && data.ok));
+              if (data.offline === true) {
+                return warn("离线模式 · 合并 " + number(data.merged_positions) + " 个持仓");
+              }
+              const merged = number(data.merged_positions);
+              const seen = number(data.last && data.last.positions);
+              const reason = String((data.last && data.last.merge_reason) || "");
+              if (merged > 0) return "已就绪 · 合并 " + merged + " 个持仓";
+              // merged=0 未必是坏事：后端已是全量时行业层会主动跳过合并，此时 last.positions 有数
+              if (seen > 0 && /already_full|全量/.test(reason)) {
+                return "已就绪 · 合并 0（后端已全量 " + seen + " 个）";
+              }
+              return warn("在线但未合并到持仓（merged_positions=" + merged + "）");
             },
           },
           {
+            // 重点：不能只看"有响应"。keyLoaded=false 时桥接活着但新闻检索不可用。
             id: "bridge",
             name: "搜索桥接",
-            endpoint: "127.0.0.1:18999",
+            endpoint: "GET :18999/health",
             required: false,
             probe: async () => {
-              const data = await getJson(BRIDGE + "/health", PROBE_TIMEOUT_MS);
-              if (!data) throw new Error("无响应");
-              return "已就绪";
+              const data = await hint("搜索桥", () => getJson(BRIDGE + "/health", PROBE_TIMEOUT_MS));
+              if (!data || data.ok !== true) return warn("桥接返回 ok=" + String(data && data.ok));
+              if (data.keyLoaded === false) return warn("API Key 未加载，新闻检索不可用");
+              if (data.keyLoaded !== true) return warn("响应缺少 keyLoaded，无法确认 API Key 状态");
+              return "已就绪 · keyLoaded=true" + (data.model ? " · " + data.model : "");
+            },
+          },
+          {
+            id: "email",
+            name: "邮件通道",
+            endpoint: "GET /api/v1/notification/receivers",
+            required: false,
+            probe: async () => {
+              const data = await hint("邮件通道", () =>
+                getJson(BACKEND + "/api/v1/notification/receivers", PROBE_TIMEOUT_MS)
+              );
+              const receivers = Array.isArray(data.receivers) ? data.receivers : [];
+              // email_configured = EMAIL_SENDER && EMAIL_PASSWORD 都非空（后端语义）
+              if (data.email_configured !== true) {
+                return warn("邮件通道未配置（缺 EMAIL_SENDER 或 EMAIL_PASSWORD）");
+              }
+              if (!receivers.length) return warn("未配置收件人（EMAIL_RECEIVERS 为空）");
+              return receivers.length + " 个收件人 · 发件人与授权码已配置";
+            },
+          },
+          {
+            // 没有专门的"同步状态"接口：用持仓流水的 created_at 作为最近一次数据写入时间。
+            id: "sync",
+            name: "持仓同步",
+            endpoint: "GET /api/v1/portfolio/trades",
+            required: false,
+            probe: async () => {
+              const data = await hint("持仓流水", () =>
+                getJson(BACKEND + "/api/v1/portfolio/trades?page=1&page_size=100", PROBE_TIMEOUT_MS)
+              );
+              const items = Array.isArray(data.items) ? data.items : [];
+              if (!items.length) return warn("暂无持仓流水，无法判断上次同步时间");
+              let newest = 0;
+              items.forEach((it) => {
+                const ts = Date.parse((it && it.created_at) || "");
+                if (!Number.isNaN(ts) && ts > newest) newest = ts;
+              });
+              if (!newest) return warn("持仓流水缺少写入时间（created_at）");
+              const hours = (Date.now() - newest) / 3600000;
+              const suffix = number(data.total) > items.length ? "（近 " + items.length + " 条）" : "";
+              const stamp = "最近写入 " + fmtStamp(newest) + "（" + relAge(hours) + "）" + suffix;
+              if (hours <= 24) return stamp;
+              return warn(stamp + "，持仓可能未同步");
             },
           },
         ];
 
         // ----------------------------- 工具 -----------------------------
-        function fetchWithTimeout(url, ms) {
+        function fetchWithTimeout(url, ms, opts) {
           const ctrl = new AbortController();
           const timer = setTimeout(() => ctrl.abort(), ms);
-          return fetch(url, { signal: ctrl.signal, cache: "no-store" }).finally(() =>
-            clearTimeout(timer)
-          );
+          const init = Object.assign({ signal: ctrl.signal, cache: "no-store" }, opts || {});
+          return fetch(url, init).finally(() => clearTimeout(timer));
         }
 
         async function getJson(url, ms) {
           const res = await fetchWithTimeout(url, ms);
-          if (!res.ok) throw new Error("HTTP " + res.status);
+          if (!res.ok) throw httpError(res.status);
           return res.json();
         }
 
+        function httpError(status) {
+          const err = new Error("HTTP " + status);
+          err.httpStatus = status;
+          return err;
+        }
+
         const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+        // --------------------------- 探针小工具 ---------------------------
+        const clock = () =>
+          window.performance && window.performance.now ? window.performance.now() : Date.now();
+        const number = (v) => {
+          const n = Number(v);
+          return Number.isFinite(n) ? n : 0;
+        };
+        const warn = (detail) => ({ status: "warn", detail: detail });
+        const errText = (e) => String((e && e.message) || e || "未知错误");
+
+        // 可选接口 404/超时不能把整页判失败：补一句人话原因，交给 probeOne 判黄灯。
+        async function hint(label, fn) {
+          try {
+            return await fn();
+          } catch (e) {
+            const err = new Error(label + "不可用（" + errText(e) + "）");
+            if (e && e.httpStatus) err.httpStatus = e.httpStatus;
+            throw err;
+          }
+        }
+
+        // 跨域被拦时用 no-cors 探活：拿到 opaque 响应就说明端口是通的
+        async function reachable(url) {
+          try {
+            const res = await fetchWithTimeout(url, PROBE_TIMEOUT_MS, { mode: "no-cors" });
+            return Boolean(res);
+          } catch (_e) {
+            return false;
+          }
+        }
+
+        // 数据库与行情两条读同一份快照，共享一次请求，避免开屏重复打后端。
+        const sharedCache = new Map();
+        function sharedJson(url, ms) {
+          if (!sharedCache.has(url)) {
+            const p = getJson(url, ms).catch((e) => {
+              sharedCache.delete(url);
+              throw e;
+            });
+            sharedCache.set(url, p);
+          }
+          return sharedCache.get(url);
+        }
+
+        function flattenPositions(snap) {
+          const accounts = snap && Array.isArray(snap.accounts) ? snap.accounts : [];
+          const out = [];
+          accounts.forEach((a) => {
+            if (a && Array.isArray(a.positions)) out.push.apply(out, a.positions);
+          });
+          return out;
+        }
+
+        const countPositions = (snap) => flattenPositions(snap).length;
+
+        function pad2(n) {
+          return (n < 10 ? "0" : "") + n;
+        }
+
+        // 最近交易日：周末回退到周五。法定节假日本地判断不了，只按周末折算。
+        function latestTradingDay() {
+          const d = new Date();
+          const back = d.getDay() === 0 ? 2 : d.getDay() === 6 ? 1 : 0;
+          d.setDate(d.getDate() - back);
+          return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate());
+        }
+
+        function fmtStamp(ts) {
+          const d = new Date(ts);
+          return (
+            pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + " " +
+            pad2(d.getHours()) + ":" + pad2(d.getMinutes())
+          );
+        }
+
+        function relAge(hours) {
+          if (hours < 1) return Math.max(1, Math.round(hours * 60)) + " 分钟前";
+          if (hours < 24) return Math.round(hours) + " 小时前";
+          return Math.round(hours / 24) + " 天前";
+        }
 
         // ----------------------------- 状态 -----------------------------
         const state = {
@@ -664,7 +902,11 @@
             icon.textContent = "·";
             icon.style.color = "var(--dim)";
           }
-          if (detail !== undefined) det.textContent = detail;
+          if (detail !== undefined) {
+            det.textContent = detail;
+            // 细节列超宽会省略号，hover 用 title 看全文
+            det.title = detail;
+          }
         }
 
         // 进度条：数值 + 时间双驱动。
@@ -712,19 +954,25 @@
 
         // ----------------------------- 探测 -----------------------------
         async function probeOne(check) {
+          const attempts = check.attempts || MAX_ATTEMPTS;
           let lastErr = null;
-          for (let i = 0; i < MAX_ATTEMPTS; i++) {
+          for (let i = 0; i < attempts; i++) {
             if (state.aborted) throw new Error("aborted");
             try {
-              const detail = await check.probe();
-              return { ok: true, detail: detail };
+              const r = await check.probe();
+              if (typeof r === "string") return { status: "pass", detail: r };
+              const status = r && r.status === "warn" ? "warn" : "pass";
+              return { status: status, detail: String((r && r.detail) || "") };
             } catch (e) {
               lastErr = e;
+              // 4xx 是确定性的（路由不存在/参数不对/未授权），重试 20 次只会白等 30 秒
+              const httpStatus = e && e.httpStatus;
+              if (typeof httpStatus === "number" && httpStatus >= 400 && httpStatus < 500) break;
               // 前几轮失败是正常的（服务还在启动），保持 active 状态继续等
-              if (i < MAX_ATTEMPTS - 1) await sleep(RETRY_DELAY_MS);
+              if (i < attempts - 1) await sleep(RETRY_DELAY_MS);
             }
           }
-          return { ok: false, detail: String((lastErr && lastErr.message) || lastErr || "未知错误") };
+          return { status: "fail", detail: errText(lastErr) };
         }
 
         let maximRevealed = false;
@@ -755,6 +1003,7 @@
           state.running = true;
           state.aborted = false;
           state.results.clear();
+          sharedCache.clear();
 
           el.retryBtn.disabled = true;
           el.forceBtn.disabled = true;
@@ -791,16 +1040,22 @@
               const result = await probeOne(check);
               if (state.aborted) return;
 
-              state.results.set(check.id, result);
+              // 可选项探不到不算失败：降级成黄灯，并在 detail 里写明原因
+              let status = result.status;
+              let detail = result.detail;
+              if (status === "fail" && !check.required) {
+                status = "warn";
+                detail = detail + "，不影响进入";
+              }
+
+              state.results.set(check.id, {
+                status: status,
+                detail: detail,
+                ok: status === "pass",
+              });
               done += 1;
 
-              if (result.ok) {
-                setRow(check.id, "pass", result.detail);
-              } else if (check.required) {
-                setRow(check.id, "fail", result.detail);
-              } else {
-                setRow(check.id, "warn", result.detail + "（不影响进入）");
-              }
+              setRow(check.id, status, detail);
 
               setProgress(done, CHECKS.length);
               el.stage.textContent = "已完成 " + done + "/" + CHECKS.length + " 项检查";
@@ -834,20 +1089,21 @@
           const requiredFails = CHECKS.filter(
             (c) => c.required && !(state.results.get(c.id) || {}).ok
           );
-          const optionalFails = CHECKS.filter(
-            (c) => !c.required && !(state.results.get(c.id) || {}).ok
+          // 黄灯 = 可选项里 status 为 warn 的条目（接口挂了/数据滞后/配置缺失都算）
+          const warnItems = CHECKS.filter(
+            (c) => !c.required && (state.results.get(c.id) || {}).status === "warn"
           );
 
           if (requiredFails.length === 0) {
-            el.badge.textContent = "就绪";
+            el.badge.textContent = warnItems.length ? "就绪 · " + warnItems.length + " 项提示" : "就绪";
             el.bar.className = "bar";
             stopBarTicker();
             paintBar(100);
             el.stage.textContent = "自检通过（" + elapsed + " 秒）";
 
-            const warnNote = optionalFails.length
-              ? '<div style="margin-top:6px;color:#fcd34d">另有 ' + optionalFails.length +
-                " 项可选服务未就绪（" + optionalFails.map((c) => c.name).join("、") +
+            const warnNote = warnItems.length
+              ? '<div style="margin-top:6px;color:#fcd34d">另有 ' + warnItems.length +
+                " 项提示（" + warnItems.map((c) => c.name).join("、") +
                 "），相关功能会降级，不影响主界面使用。</div>"
               : "";
             setVerdict(
@@ -887,9 +1143,10 @@
                   escapeHtml(String(r.detail || "未知错误")) + "</li>";
               })
               .join("");
-            const optNote = optionalFails.length
-              ? '<div style="margin-top:8px;color:#fcd34d">另有 ' + optionalFails.length +
-                " 项可选服务未就绪，不是本次失败原因。</div>"
+            const optNote = warnItems.length
+              ? '<div style="margin-top:8px;color:#fcd34d">另有 ' + warnItems.length +
+                " 项提示（" + warnItems.map((c) => c.name).join("、") +
+                "），不是本次失败原因。</div>"
               : "";
             setVerdict(
               "bad",

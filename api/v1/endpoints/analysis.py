@@ -89,6 +89,7 @@ from src.services.task_queue import (
 from src.services.analysis_service import asset_type_from_canonical_code
 from src.services.report_builder_service import (
     build_analysis_report_payload,
+    load_persisted_record_id,
     load_sync_fundamental_sources,
     stringify_report_strategy_value,
 )
@@ -626,6 +627,13 @@ def _handle_sync_analysis(
             query_id=query_id,
             stock_code=result.get("stock_code", stock_code),
         )
+        # The sync response must carry the persisted record id: clients use
+        # report.meta.id to fetch the rendered Markdown body
+        # (GET /history/{id}/markdown), open the full-report drawer and ask follow-ups.
+        record_id = load_persisted_record_id(
+            query_id,
+            result.get("stock_code", stock_code),
+        )
         report = _build_analysis_report(
             report_data,
             query_id,
@@ -634,6 +642,7 @@ def _handle_sync_analysis(
             context_snapshot=context_snapshot,
             fallback_fundamental_payload=fundamental_snapshot,
             fallback_raw_result_payload=raw_result_snapshot or result,
+            record_id=record_id,
         )
 
         return AnalysisResultResponse(
@@ -1447,6 +1456,7 @@ def _build_analysis_report(
         context_snapshot: Optional[Any] = None,
         fallback_fundamental_payload: Optional[Dict[str, Any]] = None,
         fallback_raw_result_payload: Optional[Any] = None,
+        record_id: Optional[int] = None,
 ) -> AnalysisReport:
     """
     构建符合 API 规范的分析报告（委托服务层统一组装契约，保持 REST 与 MCP 一致）。
@@ -1459,6 +1469,7 @@ def _build_analysis_report(
         context_snapshot=context_snapshot,
         fallback_fundamental_payload=fallback_fundamental_payload,
         fallback_raw_result_payload=fallback_raw_result_payload,
+        record_id=record_id,
     )
     meta = ReportMeta(**payload["meta"])
     summary = ReportSummary(**payload["summary"])

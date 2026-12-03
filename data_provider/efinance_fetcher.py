@@ -266,6 +266,37 @@ def _classify_eastmoney_error(exc: Exception) -> Tuple[str, str]:
     return "unknown_request_error", message
 
 
+def _harden_efinance_http_session() -> bool:
+    """Cap efinance's built-in 5-attempt retry storm on dropped connections.
+
+    efinance mounts ``HTTPAdapter(max_retries=5)`` on its global session, so one
+    dropped connection (the eastmoney edge closes scraping-shaped requests) turns
+    into six attempts and five urllib3 WARNING lines. One attempt is enough for a
+    genuine blip; the per-host circuit breaker skips a closed host for the rest of
+    the run. Applied once per process; failures are non-fatal (fail-open).
+    """
+    try:
+        from efinance.shared import session as _ef_session  # type: ignore[import-not-found]
+    except Exception as exc:  # pragma: no cover - efinance layout change
+        logger.debug("[EfinanceFetcher] session hardening skipped: %s", exc)
+        return False
+    try:
+        from .http_retry_policy import RETRY_TOTAL as _retry_total
+        from .http_retry_policy import install_retry_policy
+
+        applied = install_retry_policy(_ef_session)
+        if applied:
+            logger.info(
+                "[EfinanceFetcher] efinance global session retries capped (%d retry after the first attempt)",
+                _retry_total,
+            )
+        return applied
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.debug("[EfinanceFetcher] session hardening failed (fail-open): %s", exc)
+        return False
+
+
+
 class EfinanceFetcher(BaseFetcher):
     """
     Efinance 数据源实现
@@ -302,6 +333,8 @@ class EfinanceFetcher(BaseFetcher):
         # 东财补丁开启才执行打补丁操作
         if get_config().enable_eastmoney_patch:
             eastmoney_patch()
+        _harden_efinance_http_session()
+
 
     @staticmethod
     def _build_history_failure_message(
@@ -1334,7 +1367,9 @@ class EfinanceFetcher(BaseFetcher):
             ]
             return top_sectors, bottom_sectors
         except Exception as e:
-            logger.error(f"[efinance] Failed to fetch sector rankings: {e}")
+            # Sector/board rankings are non-critical enrichment: a failed ranking
+            # fetch degrades the report, it does not fail the analysis run.
+            logger.warning(f"[efinance] Failed to fetch sector rankings: {e}")
             return None
     
     def get_base_info(self, stock_code: str) -> Optional[Dict[str, Any]]:

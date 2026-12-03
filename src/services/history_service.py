@@ -1465,6 +1465,20 @@ class HistoryService:
                     "",
                 ])
 
+        # ========== 兜底：仪表盘缺失/过薄时仍要渲染可读正文 ==========
+        # A truncated or schema-rejected LLM reply still yields summary/strategy text
+        # (text fallback). Without this, the stored report body collapses to a
+        # header-only page and the user sees "分析失败".
+        core = dashboard.get('core_conclusion') if isinstance(dashboard, dict) else None
+        battle = dashboard.get('battle_plan') if isinstance(dashboard, dict) else None
+        sniper = battle.get('sniper_points') if isinstance(battle, dict) else None
+        if not isinstance(core, dict) or not core or not isinstance(sniper, dict) or not sniper:
+            fallback_markdown = self._build_dashboard_fallback_markdown(
+                result, record, report_language, report_date
+            )
+            if fallback_markdown:
+                report_lines.extend(["", "---", "", fallback_markdown, ""])
+
         # ========== 底部 ==========
         report_lines.extend([
             "---",
@@ -1473,6 +1487,59 @@ class HistoryService:
         ])
 
         return "\n".join(report_lines)
+
+    def _build_dashboard_fallback_markdown(
+        self,
+        result: AnalysisResult,
+        record,
+        report_language: str,
+        report_date: str,
+    ) -> str:
+        """Render the summary/strategy/details fallback body for a thin dashboard."""
+        try:
+            from src.services.report_builder_service import build_fallback_report_markdown
+
+            payload = {
+                "meta": {
+                    "stock_code": result.code,
+                    "stock_name": result.name,
+                    "report_language": report_language,
+                    "created_at": report_date,
+                },
+                "summary": {
+                    "analysis_summary": result.analysis_summary,
+                    "operation_advice": result.operation_advice,
+                    "trend_prediction": result.trend_prediction,
+                    "sentiment_score": result.sentiment_score,
+                },
+                "strategy": {
+                    "ideal_buy": getattr(record, "ideal_buy", None),
+                    "secondary_buy": getattr(record, "secondary_buy", None),
+                    "stop_loss": getattr(record, "stop_loss", None),
+                    "take_profit": getattr(record, "take_profit", None),
+                },
+                "details": {
+                    "news_content": result.news_summary,
+                    "raw_result": {
+                        "technical_analysis": result.technical_analysis,
+                        "ma_analysis": result.ma_analysis,
+                        "volume_analysis": result.volume_analysis,
+                        "pattern_analysis": result.pattern_analysis,
+                        "fundamental_analysis": result.fundamental_analysis,
+                        "risk_warning": result.risk_warning,
+                        "key_points": result.key_points,
+                    },
+                },
+            }
+            return build_fallback_report_markdown(
+                payload,
+                report_language=report_language,
+                report_date=report_date,
+                include_header=False,
+            )
+        except Exception as exc:
+            logger.warning("Fallback report body render failed for %s: %s", result.code, exc)
+            return ""
 
     @staticmethod
     def _format_strategy_skill_items(items: Any, report_language: str = "zh") -> str:

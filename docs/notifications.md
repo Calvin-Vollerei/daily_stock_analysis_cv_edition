@@ -129,7 +129,7 @@ EMAIL_RECEIVERS=2966579796@qq.com
 
 1. **今日市场概况**：读取本地已落库的大盘复盘（`analysis_history` 中 `report_type=market_review` 的 `market_review_payload`），取主要指数涨跌幅、市场温度（market light）与复盘结论/仓位建议；正文会标出这份复盘的**实际复盘日期**，因此周末/节假日或未开启大盘复盘调度时，看到的是最近一次落库的复盘而不是当天数据；
 2. **账户与持仓表现**：按只读方式回放持仓（不写入数据库），给出总资产、今日盈亏（对比上一个已记录的净值日期）、累计浮动盈亏、现金，以及权重最高的持仓明细。今日盈亏只在「今天持有的账户集合与币种都能在历史快照里找到对应记录」时给出，否则显示 `—`，避免把新增账户入金算成收益、把已清仓账户算成亏损；
-3. **风险与集中度**：复用 `PORTFOLIO_RISK_CONCENTRATION_ALERT_PCT` / `PORTFOLIO_RISK_STOP_LOSS_ALERT_PCT` / `PORTFOLIO_RISK_DRAWDOWN_ALERT_PCT` 阈值，给出集中度、止损警戒、当前回撤与缺价提示。回撤需要至少两个净值快照，不足时正文直接写明「暂不计算回撤」；多币种组合（账户基准币种不一致）不计算回撤，避免把不同币种的历史净值直接相加；
+3. **风险与集中度**：复用 `PORTFOLIO_RISK_CONCENTRATION_ALERT_PCT` / `PORTFOLIO_RISK_STOP_LOSS_ALERT_PCT` / `PORTFOLIO_RISK_DRAWDOWN_ALERT_PCT` 阈值，给出集中度、止损警戒、回撤与缺价提示。回撤与风险看板共用同一实现（`src/services/portfolio_drawdown.py`，口径 `funded_accounts` + TWR）：先按「有权益的账户集合一致」切出可比区间并只取最近一段，再把每日外部资金进出与买卖现金流从日收益中剔除、链接成净值指数，取该区间内的最大回撤。这样出金不会被读成亏损（线上曾把 17,006 元、7,782 元两笔出金算成 60.07% 回撤，同段历史剔除资金流后仅 0.52%）；区间内不足两个可比观测点时正文写明「暂不计算回撤」，多币种账户先按各账户汇率折算到组合币种再比较。正文只显示一个百分比，实际覆盖的起止日期、账户数与被剔除天数见风险接口的 `drawdown.coverage`；
 4. **后市展望与调仓建议**：复用 `LLM_CHANNELS` 配置的现有链路（`GeminiAnalyzer.generate_text`）生成一段展望+调仓建议；LLM 不可用或返回空时会**降级为规则化文字**，邮件照常发送。
 
 配置只有四项，收件人继续复用 `EMAIL_RECEIVERS`（留空则发给发件人自己）：

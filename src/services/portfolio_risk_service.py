@@ -14,6 +14,7 @@ from src.config import Config, get_config
 from src.repositories.portfolio_repo import PortfolioRepository
 from src.services.decision_signal_service import DecisionSignalService
 from src.services.decision_signal_summary import summarize_decision_signal
+from src.services.portfolio_drawdown import build_drawdown_report
 from src.services.portfolio_service import PortfolioService
 
 logger = logging.getLogger(__name__)
@@ -44,6 +45,10 @@ class PortfolioRiskService:
     # does not resolve in time is reported as unclassified instead of blocking.
     _SECTOR_LOOKUP_BUDGET_SECONDS = 4.0
     _SECTOR_LOOKUP_WORKERS = 8
+
+    # The drawdown caliber (funded-account window + flow-adjusted TWR series)
+    # lives in ``src.services.portfolio_drawdown`` so the daily summary email
+    # reports exactly the same number as this risk report.
 
     def __init__(
         self,
@@ -620,54 +625,20 @@ class PortfolioRiskService:
         threshold_pct: float,
         lookback_days: int,
     ) -> Dict[str, Any]:
-        rows = self.repo.list_daily_snapshots_for_risk(
-            as_of=as_of_date,
-            cost_method=cost_method,
+        """Flow-adjusted drawdown, shared with the daily summary email.
+
+        The caliber and its helpers live in ``src.services.portfolio_drawdown``
+        so both surfaces report the same number for the same history.
+        """
+        return build_drawdown_report(
+            repo=self.repo,
+            portfolio_service=self.portfolio_service,
             account_id=account_id,
+            as_of_date=as_of_date,
+            cost_method=cost_method,
+            threshold_pct=threshold_pct,
             lookback_days=lookback_days,
         )
-        if not rows:
-            return {
-                "series_points": 0,
-                "max_drawdown_pct": 0.0,
-                "current_drawdown_pct": 0.0,
-                "alert": False,
-                "fx_stale": False,
-            }
-
-        grouped: Dict[str, float] = {}
-        stale_flag = False
-        for row in rows:
-            key = row.snapshot_date.isoformat()
-            converted, stale, _ = self.portfolio_service.convert_amount(
-                amount=float(row.total_equity or 0.0),
-                from_currency=str(row.base_currency or "CNY"),
-                to_currency="CNY",
-                as_of_date=row.snapshot_date,
-            )
-            grouped[key] = grouped.get(key, 0.0) + converted
-            stale_flag = stale_flag or stale or bool(row.fx_stale)
-
-        series: List[Tuple[str, float]] = sorted(grouped.items(), key=lambda item: item[0])
-        peak = 0.0
-        max_drawdown = 0.0
-        current_drawdown = 0.0
-        for _, equity in series:
-            peak = max(peak, equity)
-            if peak <= 0:
-                drawdown = 0.0
-            else:
-                drawdown = (peak - equity) / peak * 100.0
-            max_drawdown = max(max_drawdown, drawdown)
-            current_drawdown = drawdown
-
-        return {
-            "series_points": len(series),
-            "max_drawdown_pct": round(max_drawdown, 4),
-            "current_drawdown_pct": round(current_drawdown, 4),
-            "alert": bool(max_drawdown >= threshold_pct),
-            "fx_stale": stale_flag,
-        }
 
     @staticmethod
     def _build_stop_loss(snapshot: Dict[str, Any], thresholds: Dict[str, Any]) -> Dict[str, Any]:

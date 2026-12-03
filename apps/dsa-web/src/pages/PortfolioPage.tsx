@@ -246,6 +246,9 @@ const PORTFOLIO_RISK_DASHBOARD_TEXT = {
     stalePrice: '未刷新',
     priceRefreshHint: '价格未刷新，请点击刷新',
     positions: '持仓',
+    coverageStart: '起算日',
+    coverageExcluded: '剔除天数',
+    coverageDays: '天',
     fxStaleNotice: '汇率尚未更新，跨币种折算金额可能有偏差；风险指标仍按现有汇率计算。',
     snapshotUnavailable: '持仓快照不可用',
     snapshotUnavailableDescription: '无法确认持仓数量或估值，请刷新重试。',
@@ -277,6 +280,9 @@ const PORTFOLIO_RISK_DASHBOARD_TEXT = {
     stalePrice: 'Not refreshed',
     priceRefreshHint: 'Prices not refreshed — click Refresh',
     positions: 'Positions',
+    coverageStart: 'Since',
+    coverageExcluded: 'Excluded days',
+    coverageDays: 'd',
     fxStaleNotice: 'FX rate has not been refreshed; cross-currency amounts may drift. Risk metrics still use the current rate.',
     snapshotUnavailable: 'Portfolio snapshot unavailable',
     snapshotUnavailableDescription: 'Holdings and valuation are unknown. Refresh to try again.',
@@ -468,6 +474,34 @@ function getPortfolioRiskAvailability(
     decisionSignalRisk: hasBooleanField(decisionSignalRisk, 'available')
       && decisionSignalRisk.available === true
       && hasNumberField(decisionSignalRisk, 'total'),
+  };
+}
+
+type PortfolioDrawdownCoverage = {
+  start: string;
+  end: string | null;
+  accounts: number;
+  excludedDays: number;
+};
+
+/**
+ * 回撤口径的覆盖区间。coverage 是服务端新增的附加字段，旧服务端没有时返回 null，
+ * 卡片保持原有渲染（不因缺字段变成不可用）。
+ */
+function readDrawdownCoverage(risk: PortfolioRiskResponse | null): PortfolioDrawdownCoverage | null {
+  const drawdown = risk?.drawdown as unknown as Record<string, unknown> | undefined;
+  const raw = drawdown?.['coverage'];
+  if (!raw || typeof raw !== 'object') return null;
+  const coverage = raw as Record<string, unknown>;
+  const start = typeof coverage['start'] === 'string' ? coverage['start'] : null;
+  if (!start) return null;
+  const excludedDays = Number(coverage['excludedDays']);
+  const accounts = Number(coverage['accounts']);
+  return {
+    start,
+    end: typeof coverage['end'] === 'string' ? coverage['end'] : null,
+    accounts: Number.isFinite(accounts) ? accounts : 0,
+    excludedDays: Number.isFinite(excludedDays) ? excludedDays : 0,
   };
 }
 
@@ -1155,6 +1189,7 @@ const PortfolioPage: React.FC = () => {
     () => getPortfolioRiskAvailability(risk, snapshot),
     [risk, snapshot],
   );
+  const drawdownCoverage = useMemo(() => readDrawdownCoverage(risk), [risk]);
   const snapshotMatchesAccountScope = useMemo(() => {
     if (!snapshot) return false;
     const snapshotAccountIds = new Set((snapshot.accounts || []).map((account) => account.accountId));
@@ -2200,6 +2235,11 @@ const PortfolioPage: React.FC = () => {
             <div>{text.maxDrawdown}: {riskAvailability.drawdown ? formatPct(risk?.drawdown?.maxDrawdownPct) : '--'}</div>
             <div>{text.currentDrawdown}: {riskAvailability.drawdown ? formatPct(risk?.drawdown?.currentDrawdownPct) : '--'}</div>
             <div>{text.alert}: {riskAvailability.drawdown ? (risk?.drawdown?.alert ? text.yes : text.no) : riskDashboardText.unavailable}</div>
+            {riskAvailability.drawdown && drawdownCoverage ? (
+              <div>
+                {riskDashboardText.coverageStart}: {drawdownCoverage.start} · {riskDashboardText.coverageExcluded}: {drawdownCoverage.excludedDays}{riskDashboardText.coverageDays}
+              </div>
+            ) : null}
           </div>
         </Card>
         <Card padding="md">

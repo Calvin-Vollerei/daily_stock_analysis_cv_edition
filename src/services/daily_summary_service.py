@@ -41,6 +41,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from src.formatters import markdown_to_html_document, markdown_to_plain_text
 from src.report_language import normalize_report_language
+from src.services.portfolio_drawdown import build_drawdown_report
 
 logger = logging.getLogger(__name__)
 
@@ -697,6 +698,48 @@ def _account_breakdown(
     return rows
 
 
+def _portfolio_drawdown(
+    *,
+    config: Any,
+    repo: Any,
+    portfolio_service: Any,
+    as_of: date,
+    cost_method: str,
+    rows: Sequence[Any],
+) -> Optional[Dict[str, Any]]:
+    """Drawdown block computed with the risk dashboard's caliber.
+
+    Delegates to ``src.services.portfolio_drawdown`` (funded-account window +
+    TWR with external flows removed) instead of re-deriving a raw equity peak,
+    so the digest and the risk dashboard cannot report different drawdowns for
+    the same history.
+
+    Returns ``None`` when the payload cannot supply the block (custom provider,
+    a service without FX conversion, or an unexpected read error): the digest
+    must still go out, and ``build_risk_section`` then reports the drawdown as
+    not computed instead of claiming a zero or falling back to a flow-blind
+    raw-equity peak.
+    """
+    if not callable(getattr(portfolio_service, "convert_amount", None)):
+        return None
+    try:
+        return build_drawdown_report(
+            repo=repo,
+            portfolio_service=portfolio_service,
+            account_id=None,
+            as_of_date=as_of,
+            cost_method=cost_method,
+            threshold_pct=float(
+                getattr(config, "portfolio_risk_drawdown_alert_pct", 15.0)
+            ),
+            lookback_days=EQUITY_LOOKBACK_DAYS,
+            rows=list(rows),
+        )
+    except Exception as exc:  # noqa: BLE001 - a risk block must not block the digest
+        logger.warning("daily summary drawdown unavailable: %s", exc)
+        return None
+
+
 def _default_portfolio_provider(config: Any, as_of: date) -> Dict[str, Any]:
     """Read the portfolio in read-only mode and add local day-change context."""
     from src.repositories.portfolio_repo import PortfolioRepository
@@ -798,6 +841,17 @@ def _default_portfolio_provider(config: Any, as_of: date) -> Dict[str, Any]:
             if single_currency
             else []
         ),
+        # Same caliber as /api/v1/portfolio/risk's drawdown block; ``None`` when
+        # it cannot be derived, which makes the risk section fall back instead
+        # of reporting a fabricated zero.
+        "drawdown": _portfolio_drawdown(
+            config=config,
+            repo=repo,
+            portfolio_service=service,
+            as_of=as_of,
+            cost_method=str(snapshot.get("cost_method") or "fifo"),
+            rows=rows,
+        ),
         "account_breakdown": _account_breakdown(
             accounts,
             previous_by_account,
@@ -876,19 +930,24 @@ def build_risk_section(config: Any, portfolio: Dict[str, Any], language: str) ->
     else:
         lines.append(labels["stop_loss_ok"].format(threshold=f"{stop_loss_threshold:.0f}"))
 
-    history = [
-        item for item in portfolio.get("equity_history") or []
-        if isinstance(item, tuple) and len(item) == 2 and (_safe_float(item[1]) or 0.0) > 0
-    ]
+    # One caliber only: the flow-adjusted block is the same number the risk
+    # dashboard shows (funded-account window + TWR), so one history cannot
+    # yield 60% here and 0.5% there. There is deliberately no raw-equity-peak
+    # fallback: a payload without the block reports "not computed" instead of
+    # resurrecting the bug that read a withdrawal as a loss.
+    drawdown_block = portfolio.get("drawdown")
+    drawdown_block = drawdown_block if isinstance(drawdown_block, dict) else None
+    covered_points = _safe_float(drawdown_block.get("series_points")) if drawdown_block else None
     drawdown_pct = 0.0
-    if len(history) >= 2:
-        # Current drawdown from the running peak. Taking the worst historical
-        # trough instead would let a single stale/zero snapshot claim a huge
-        # drawdown that says nothing about today's exposure.
-        peak = max(_safe_float(value) or 0.0 for _day, value in history)
-        current = _safe_float(history[-1][1]) or 0.0
-        if peak > 0 and current > 0:
-            drawdown_pct = max(0.0, (peak - current) / peak * 100.0)
+    drawdown_coverage: Optional[Dict[str, Any]] = None
+    drawdown_basis = "unavailable"
+    comparable = False
+    if covered_points is not None:
+        drawdown_pct = max(0.0, _safe_float(drawdown_block.get("max_drawdown_pct")) or 0.0)
+        coverage = drawdown_block.get("coverage")
+        drawdown_coverage = coverage if isinstance(coverage, dict) else None
+        drawdown_basis = "funded_accounts_flow_adjusted"
+        comparable = int(covered_points) >= 2
     if drawdown_pct > drawdown_threshold:
         lines.append(labels["drawdown_warn"].format(
             days=EQUITY_LOOKBACK_DAYS,
@@ -896,15 +955,15 @@ def build_risk_section(config: Any, portfolio: Dict[str, Any], language: str) ->
             threshold=f"{drawdown_threshold:.0f}",
         ))
         flags.append("drawdown")
-    elif len(history) >= 2:
+    elif comparable:
         lines.append(labels["drawdown_ok"].format(
             days=EQUITY_LOOKBACK_DAYS,
             pct=f"{drawdown_pct:.1f}",
             threshold=f"{drawdown_threshold:.0f}",
         ))
     else:
-        # Without a second equity point the drawdown cannot be evaluated; state
-        # that instead of silently dropping one risk dimension from the digest.
+        # Without a second comparable equity point the drawdown cannot be
+        # evaluated; state that instead of silently dropping one risk dimension.
         lines.append(labels["drawdown_insufficient"].format(days=EQUITY_LOOKBACK_DAYS))
 
     missing_quotes = [item for item in positions if not item.get("price_available")]
@@ -925,6 +984,9 @@ def build_risk_section(config: Any, portfolio: Dict[str, Any], language: str) ->
         "stop_loss_symbols": [item["symbol"] for item in breached],
         "drawdown_pct": drawdown_pct,
         "drawdown_threshold_pct": drawdown_threshold,
+        # Which window/basis the number covers, mirroring risk.drawdown.coverage.
+        "drawdown_coverage": drawdown_coverage,
+        "drawdown_basis": drawdown_basis,
     }
 
 

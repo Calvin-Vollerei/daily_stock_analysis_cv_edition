@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from src.analysis_context_pack_overview import (
     extract_analysis_context_pack_overview,
@@ -127,6 +127,34 @@ def load_sync_fundamental_sources(
             exc,
         )
         return None, None, None
+
+
+def load_persisted_record_id(query_id: str, stock_code: str) -> Optional[int]:
+    """Return the persisted analysis-history row id for a just-finished run (fail-open).
+
+    The synchronous ``/analysis/analyze`` response embeds this id as ``report.meta.id``;
+    without it clients cannot fetch the rendered Markdown body
+    (``GET /history/{id}/markdown``), open the full-report drawer, or ask follow-ups.
+    """
+    if not query_id:
+        return None
+    try:
+        from src.storage import DatabaseManager
+
+        db = DatabaseManager.get_instance()
+        records = db.get_analysis_history(query_id=query_id, code=stock_code, limit=1)
+        if not records:
+            return None
+        record_id = getattr(records[0], "id", None)
+        return int(record_id) if record_id is not None else None
+    except Exception as exc:
+        logger.debug(
+            "load persisted record id failed (fail-open): query_id=%s stock_code=%s err=%s",
+            query_id,
+            stock_code,
+            exc,
+        )
+        return None
 
 
 def build_analysis_report_payload(
@@ -333,6 +361,166 @@ def build_analysis_report_payload(
         "details": details,
         "structured_report": report_data.get("structured_report"),
     }
+
+
+def _fallback_label(report_language: str, en: str, zh: str, ko: str) -> str:
+    if report_language == "en":
+        return en
+    if report_language == "ko":
+        return ko
+    return zh
+
+
+def _fallback_section(title: str, body: Any) -> Optional[str]:
+    text = " ".join(str(body or "").splitlines()).strip() if not isinstance(body, list) else ""
+    if isinstance(body, list):
+        items = [" ".join(str(item).splitlines()).strip() for item in body if str(item or "").strip()]
+        if not items:
+            return None
+        text = "\n".join(f"- {item}" for item in items)
+    if not text:
+        return None
+    return f"### {title}\n\n{text}\n"
+
+
+def build_fallback_report_markdown(
+    report: Any,
+    *,
+    report_language: Optional[str] = None,
+    report_date: Optional[str] = None,
+    include_header: bool = True,
+) -> str:
+    """Render a readable Markdown report from summary/strategy/details alone.
+
+    This is the user-visible safety net: whenever an analysis produced a summary,
+    an operation advice, or price levels, the report body must never be empty even
+    if the LLM dashboard JSON was truncated or rejected by schema validation.
+    Returns an empty string only when the payload carries no usable content at all.
+    """
+    data = report if isinstance(report, dict) else {}
+    meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+    summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
+    strategy = data.get("strategy") if isinstance(data.get("strategy"), dict) else {}
+    details = data.get("details") if isinstance(data.get("details"), dict) else {}
+    raw_result = details.get("raw_result") if isinstance(details.get("raw_result"), dict) else {}
+
+    language = normalize_report_language(
+        report_language or meta.get("report_language") or getattr(Config.get_instance(), "report_language", "zh")
+    )
+    code = str(meta.get("stock_code") or raw_result.get("code") or "").strip()
+    name = str(meta.get("stock_name") or raw_result.get("name") or code).strip() or code
+
+    def _text(*values: Any) -> str:
+        for value in values:
+            if isinstance(value, list):
+                joined = "; ".join(str(item).strip() for item in value if str(item or "").strip())
+                if joined:
+                    return joined
+                continue
+            if value is None:
+                continue
+            text = " ".join(str(value).splitlines()).strip()
+            if text:
+                return text
+        return ""
+
+    analysis_summary = _text(summary.get("analysis_summary"), raw_result.get("analysis_summary"))
+    operation_advice = _text(summary.get("operation_advice"), raw_result.get("operation_advice"))
+    trend = _text(summary.get("trend_prediction"), raw_result.get("trend_prediction"))
+    score = summary.get("sentiment_score")
+    if score is None:
+        score = raw_result.get("sentiment_score")
+
+    ideal_buy = _text(strategy.get("ideal_buy"))
+    secondary_buy = _text(strategy.get("secondary_buy"))
+    stop_loss = _text(strategy.get("stop_loss"))
+    take_profit = _text(strategy.get("take_profit"))
+
+    if not any((analysis_summary, operation_advice, stop_loss, ideal_buy, take_profit)):
+        return ""
+
+    labels = {
+        "date": _fallback_label(language, "Analysis date", "分析日期", "분석일"),
+        "thesis": _fallback_label(language, "Thesis", "分析摘要", "분석 요약"),
+        "advice": _fallback_label(language, "Action", "操作建议", "운영 제안"),
+        "trend": _fallback_label(language, "Trend", "趋势判断", "추세 판단"),
+        "score": _fallback_label(language, "Score", "评分", "점수"),
+        "levels": _fallback_label(language, "Price levels", "买卖点位", "가격 구간"),
+        "ideal_buy": _fallback_label(language, "Ideal entry", "理想买入点", "이상 매수점"),
+        "secondary_buy": _fallback_label(language, "Secondary entry", "次优买入点", "차선 매수점"),
+        "stop_loss": _fallback_label(language, "Stop loss", "止损位", "손절가"),
+        "take_profit": _fallback_label(language, "Target", "目标位", "목표가"),
+        "tech": _fallback_label(language, "Technicals", "技术面", "기술적 분석"),
+        "ma": _fallback_label(language, "Moving averages", "均线", "이동평균"),
+        "volume": _fallback_label(language, "Volume", "量能", "거래량"),
+        "pattern": _fallback_label(language, "Patterns", "形态", "패턴"),
+        "fundamental": _fallback_label(language, "Fundamentals", "基本面", "펀더멘털"),
+        "news": _fallback_label(language, "News", "消息面", "뉴스"),
+        "risk": _fallback_label(language, "Risk warning", "风险提示", "리스크 경고"),
+        "key_points": _fallback_label(language, "Key points", "关键要点", "핵심 포인트"),
+        "note": _fallback_label(
+            language,
+            "Rendered from the analysis summary/strategy details because the structured dashboard was unavailable.",
+            "结构化仪表盘数据不可用，本报告由分析摘要、操作建议与买卖点位等已生成内容渲染。",
+            "구조화 대시보드를 사용할 수 없어 분석 요약/전략 내용으로 보고서를 생성했습니다.",
+        ),
+    }
+
+    lines: List[str] = []
+    if include_header:
+        lines.extend([
+            f"# 📊 {name} ({code})",
+            "",
+            f"> {labels['date']}: **{_text(report_date, meta.get('created_at'), datetime.now().strftime('%Y-%m-%d'))}**",
+            "",
+            "---",
+            "",
+        ])
+    if analysis_summary:
+        lines.extend([f"### 📌 {labels['thesis']}", "", analysis_summary, ""])
+    headline_bits = []
+    if operation_advice:
+        headline_bits.append(f"**{labels['advice']}**: {operation_advice}")
+    if trend:
+        headline_bits.append(f"**{labels['trend']}**: {trend}")
+    if score is not None:
+        headline_bits.append(f"**{labels['score']}**: {score}")
+    if headline_bits:
+        lines.extend([" | ".join(headline_bits), ""])
+    level_rows = [
+        (labels["ideal_buy"], ideal_buy),
+        (labels["secondary_buy"], secondary_buy),
+        (labels["stop_loss"], stop_loss),
+        (labels["take_profit"], take_profit),
+    ]
+    level_rows = [(label, value) for label, value in level_rows if value]
+    if level_rows:
+        level_header = _fallback_label(language, "Level", "类型", "구간")
+        value_header = _fallback_label(language, "Value", "价位", "가격")
+        lines.extend([
+            f"### 🎯 {labels['levels']}",
+            "",
+            f"| {level_header} | {value_header} |",
+            "|------|------|",
+        ])
+        for label, value in level_rows:
+            lines.append(f"| {label} | {value} |")
+        lines.append("")
+    for title, body in (
+        (f"📈 {labels['tech']}", _text(details.get("technical_analysis"), raw_result.get("technical_analysis"))),
+        (f"📉 {labels['ma']}", _text(raw_result.get("ma_analysis"))),
+        (f"📊 {labels['volume']}", _text(raw_result.get("volume_analysis"))),
+        (f"🔍 {labels['pattern']}", _text(raw_result.get("pattern_analysis"))),
+        (f"🏢 {labels['fundamental']}", _text(raw_result.get("fundamental_analysis"))),
+        (f"📰 {labels['news']}", _text(details.get("news_content"), raw_result.get("news_summary"))),
+        (f"⚠️ {labels['risk']}", _text(raw_result.get("risk_warning"))),
+        (f"🔑 {labels['key_points']}", _text(raw_result.get("key_points"))),
+    ):
+        section = _fallback_section(title, body)
+        if section:
+            lines.extend([section])
+    lines.extend(["---", "", f"*{labels['note']}*", ""])
+    return "\n".join(line for line in lines if line is not None)
 
 
 def get_latest_analysis_report_payload(stock_code: str) -> Optional[Dict[str, Any]]:
