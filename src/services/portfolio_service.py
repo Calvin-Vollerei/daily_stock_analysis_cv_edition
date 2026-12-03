@@ -6,11 +6,14 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 import time
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+
+import requests
 
 from data_provider.base import canonical_stock_code, normalize_stock_code
 from src.config import get_config
@@ -1611,6 +1614,35 @@ class PortfolioService:
                     exc,
                 )
 
+            # Yahoo is unreachable from mainland China, so keep a domestic source in
+            # the chain; without it every USD position stays fx_stale and the risk
+            # dashboard has nothing it is willing to draw.
+            try:
+                rate = self._fetch_fx_rate_from_sina(
+                    from_currency=from_currency,
+                    to_currency=base_currency,
+                    as_of_date=as_of_date,
+                )
+                if rate is not None and rate > 0:
+                    self.repo.save_fx_rate(
+                        from_currency=from_currency,
+                        to_currency=base_currency,
+                        rate_date=as_of_date,
+                        rate=rate,
+                        source="sina",
+                        is_stale=False,
+                    )
+                    summary["updated_count"] += 1
+                    continue
+            except Exception as exc:  # noqa: BLE001 - keep the cached rate below
+                logger.warning(
+                    "Sina FX fetch failed for %s/%s on %s: %s",
+                    from_currency,
+                    base_currency,
+                    as_of_date.isoformat(),
+                    exc,
+                )
+
             fallback = self.repo.get_latest_fx_rate(
                 from_currency=from_currency,
                 to_currency=base_currency,
@@ -1657,6 +1689,62 @@ class PortfolioService:
         if value <= 0:
             return None
         return value
+
+    @staticmethod
+    def _fetch_fx_rate_from_sina(
+        *,
+        from_currency: str,
+        to_currency: str,
+        as_of_date: date,
+    ) -> Optional[float]:
+        """Read the spot rate from Sina.
+
+        Yahoo is unreachable from mainland China (403 / rate limited), which used
+        to leave every USD position with `fx_stale=true` and, because the risk
+        dashboard refuses to draw on stale FX, blanked the whole risk module.
+        Sina's spot feed is reachable and needs only a Referer header.
+        """
+        del as_of_date  # spot quote: the newest available rate is what we want
+        symbol = f"fx_s{from_currency.lower()}{to_currency.lower()}"
+        url = f"https://hq.sinajs.cn/list={symbol}"
+        try:
+            response = requests.get(
+                url,
+                timeout=8,
+                headers={
+                    "Referer": "https://finance.sina.com.cn",
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"
+                    ),
+                },
+            )
+        except Exception as exc:  # noqa: BLE001 - fall through to the cached rate
+            logger.warning(
+                "Sina FX quote request failed for %s/%s: %s", from_currency, to_currency, exc
+            )
+            return None
+        if response.status_code != 200:
+            logger.warning(
+                "Sina FX quote returned HTTP %s for %s/%s",
+                response.status_code,
+                from_currency,
+                to_currency,
+            )
+            return None
+        text = response.content.decode("gbk", errors="replace")
+        match = re.search(r'="([^"]*)"', text)
+        if not match or not match.group(1).strip():
+            return None
+        fields = match.group(1).split(",")
+        for raw in fields[1:6]:
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if value > 0:
+                return value
+        return None
 
     def _require_active_account(self, account_id: int) -> Any:
         account = self.repo.get_account(account_id, include_inactive=False)

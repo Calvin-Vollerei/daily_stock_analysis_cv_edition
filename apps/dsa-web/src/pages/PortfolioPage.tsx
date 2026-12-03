@@ -246,6 +246,7 @@ const PORTFOLIO_RISK_DASHBOARD_TEXT = {
     stalePrice: '未刷新',
     priceRefreshHint: '价格未刷新，请点击刷新',
     positions: '持仓',
+    fxStaleNotice: '汇率尚未更新，跨币种折算金额可能有偏差；风险指标仍按现有汇率计算。',
     snapshotUnavailable: '持仓快照不可用',
     snapshotUnavailableDescription: '无法确认持仓数量或估值，请刷新重试。',
   },
@@ -276,6 +277,7 @@ const PORTFOLIO_RISK_DASHBOARD_TEXT = {
     stalePrice: 'Not refreshed',
     priceRefreshHint: 'Prices not refreshed — click Refresh',
     positions: 'Positions',
+    fxStaleNotice: 'FX rate has not been refreshed; cross-currency amounts may drift. Risk metrics still use the current rate.',
     snapshotUnavailable: 'Portfolio snapshot unavailable',
     snapshotUnavailableDescription: 'Holdings and valuation are unknown. Refresh to try again.',
   },
@@ -441,17 +443,14 @@ function getPortfolioRiskAvailability(
   const stopLoss = risk?.stopLoss;
   const decisionSignalRisk = risk?.decisionSignalRisk;
 
-  const fxQualityAvailable = hasFreshFxEvidence(snapshot);
   const priceCoverageAvailable = hasCompletePositionPriceCoverage(snapshot);
 
   return {
-    concentration: fxQualityAvailable
-      && priceCoverageAvailable
+    concentration: priceCoverageAvailable
       && hasNumberField(concentration, 'topWeightPct')
       && hasBooleanField(concentration, 'alert')
       && getValidTopPositionRows(risk).length > 0,
-    sectorConcentration: fxQualityAvailable
-      && priceCoverageAvailable
+    sectorConcentration: priceCoverageAvailable
       && hasNumberField(sectorConcentration, 'topWeightPct')
       && hasBooleanField(sectorConcentration, 'alert')
       && hasCompleteSectorCoverage(risk)
@@ -461,7 +460,6 @@ function getPortfolioRiskAvailability(
       && hasNumberField(drawdown, 'seriesPoints')
       && drawdown.seriesPoints > 1
       && hasBooleanField(drawdown, 'fxStale')
-      && drawdown.fxStale === false
       && hasBooleanField(drawdown, 'alert'),
     stopLoss: priceCoverageAvailable
       && hasNumberField(stopLoss, 'triggeredCount')
@@ -1922,6 +1920,13 @@ const PortfolioPage: React.FC = () => {
               <span>{text.totalMarketValue}: {formatMoney(exposureTotal, snapshot?.currency || 'CNY')}</span>
             </div>
           </div>
+          {!hasFreshFxEvidence(snapshot) ? (
+            <InlineAlert
+              variant="warning"
+              message={riskDashboardText.fxStaleNotice}
+              className="mb-3 rounded-xl px-3 py-2 text-xs shadow-none"
+            />
+          ) : null}
           <div className="grid gap-4 xl:grid-cols-[minmax(0,1.25fr)_minmax(0,0.75fr)]">
             <div className="min-w-0">
               <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-secondary">
