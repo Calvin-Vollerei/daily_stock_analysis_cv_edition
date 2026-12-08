@@ -88,6 +88,24 @@ snake_case 原样透传（Web 端 `toCamelCase` 负责转换），不做字段�
 快照由仓库外的 `lookthrough-build.py`（需后端在跑）生成，属于外部数据产物；
 不做定时刷新，过期数据由 `generated_at` 字段自行披露。
 
+## 中文名称（持仓与穿透）
+
+持仓明细与穿透卡片优先显示中文名，代码作为次要信息（例如「沪深300ETF华泰柏瑞 · 510300」）。
+
+- `GET /api/v1/portfolio/snapshot` 的每个 position 追加可选字段 `name`（可为 `null`，追加字段，既有字段语义不变）。
+  前端按 `name || symbol` 渲染名称单元格，`name` 为 `null` 时只显示代码；搜索同时匹配名称、代码与账户名；
+  「名称」列按显示名排序（缺名时退回代码），默认仍是市值降序，显示名不会改变按市值排序的结果。
+- `GET /api/v1/portfolio/lookthrough` 的 `stocks[].name` 在缺名或名称等于代码时补中文名（美股/港股走腾讯行情名称），
+  取不到时保留代码，不伪造。
+- 名称解析顺序：仓库内置人工核对表（`src/data/instrument_names.py`，银行理财/黄金/当前持仓基金与当前穿透美股）
+  → 本地缓存 → 显式联网刷新。普通请求**不联网**，因此快照/穿透接口不会因为名称解析增加尾延迟。
+- 缓存位置：`<数据库目录>/cache/portfolio_names.json`（装机版即 `data/cache/portfolio_names.json`，仓库内为
+  `data/cache/`，均已 gitignore）。每条记录带 `fetched_at`；`CACHE_TTL_SECONDS`（7 天）内的记录视为新鲜，
+  过期记录在 90 天内仍继续服务，超过 90 天回退到内置表/代码。
+- 手动刷新：`GET /api/v1/portfolio/snapshot?refresh_names=true`、`GET /api/v1/portfolio/lookthrough?refresh_names=true`，
+  或 `python -m src.services.portfolio_names --refresh`（默认读取当前组合，可加 `--symbols` / `--cache-path`）。
+  联网失败只回退到缓存/代码并记英文日志，不影响接口本身。
+
 ## 后续扩展
 
 - 按账户、行业、货币和市场增加可切换暴露视图。

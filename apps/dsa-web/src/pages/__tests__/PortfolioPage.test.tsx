@@ -1,4 +1,4 @@
-﻿import type React from 'react';
+import type React from 'react';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { decisionSignalsApi } from '../../api/decisionSignals';
@@ -913,7 +913,7 @@ describe('PortfolioPage FX refresh', () => {
     expect(within(drawdownFlag as HTMLElement).getAllByText('不可用')).toHaveLength(2);
   });
 
-  it('treats stale-FX drawdown as unavailable instead of normal', async () => {
+  it('renders stale-FX drawdown with a warning instead of hiding it', async () => {
     getRisk.mockResolvedValueOnce(makeRisk({
       drawdown: {
         seriesPoints: 10,
@@ -929,11 +929,13 @@ describe('PortfolioPage FX refresh', () => {
     await waitForInitialLoad();
     const drawdownFlag = screen.getByText('回撤').closest('div.rounded-xl');
     expect(drawdownFlag).not.toBeNull();
-    expect(within(drawdownFlag as HTMLElement).getByText('--')).toBeInTheDocument();
-    expect(within(drawdownFlag as HTMLElement).getAllByText('不可用')).toHaveLength(2);
+    // 汇率过期不再整块隐藏：数字照常给，同时一条警告说明折算可能偏差
+    expect(within(drawdownFlag as HTMLElement).getByText('0.00%')).toBeInTheDocument();
+    expect(within(drawdownFlag as HTMLElement).queryByText('不可用')).not.toBeInTheDocument();
+    expect(screen.getByText(/汇率尚未更新/)).toBeInTheDocument();
   });
 
-  it('treats stale-FX concentration summaries as unavailable instead of authoritative', async () => {
+  it('renders stale-FX concentration summaries with a warning instead of hiding them', async () => {
     getSnapshot.mockResolvedValueOnce(makeSnapshot({ fxStale: true }));
     getRisk.mockResolvedValueOnce(makeRisk({
       concentration: {
@@ -958,11 +960,11 @@ describe('PortfolioPage FX refresh', () => {
     for (const label of ['个股集中', '行业集中']) {
       const flag = screen.getByText(label).closest('div.rounded-xl');
       expect(flag).not.toBeNull();
-      expect(within(flag as HTMLElement).getByText('--')).toBeInTheDocument();
-      expect(within(flag as HTMLElement).getAllByText('不可用')).toHaveLength(2);
+      expect(within(flag as HTMLElement).queryByText('不可用')).not.toBeInTheDocument();
     }
-    expect(screen.queryByText('Top1: 白酒')).not.toBeInTheDocument();
-    expect(screen.queryByText('60.00%')).not.toBeInTheDocument();
+    expect(screen.getByText('60.00%')).toBeInTheDocument();
+    expect(screen.getByText('Top1: 白酒')).toBeInTheDocument();
+    expect(screen.getByText(/汇率尚未更新/)).toBeInTheDocument();
   });
 
   it.each<{
@@ -1103,7 +1105,7 @@ describe('PortfolioPage FX refresh', () => {
     expect(screen.queryByText('暂无集中度数据')).not.toBeInTheDocument();
   });
 
-  it('uses nested account FX quality when the aggregate flag is incorrectly fresh', async () => {
+  it('warns about nested account FX quality even when the aggregate flag looks fresh', async () => {
     const snapshot = makeSnapshot({
       fxStale: false,
       positions: [makePosition({ marketValueBase: 6000 })],
@@ -1124,9 +1126,10 @@ describe('PortfolioPage FX refresh', () => {
     await waitForInitialLoad();
     const concentrationFlag = screen.getByText('个股集中').closest('div.rounded-xl');
     expect(concentrationFlag).not.toBeNull();
-    expect(within(concentrationFlag as HTMLElement).getByText('--')).toBeInTheDocument();
-    expect(within(concentrationFlag as HTMLElement).getAllByText('不可用')).toHaveLength(2);
+    expect(within(concentrationFlag as HTMLElement).getByText('100.00%')).toBeInTheDocument();
+    expect(within(concentrationFlag as HTMLElement).queryByText('不可用')).not.toBeInTheDocument();
     expect(screen.getAllByText('暴露不可用')).toHaveLength(2);
+    expect(screen.getByText(/汇率尚未更新/)).toBeInTheDocument();
   });
 
   it('marks price quality unavailable when the portfolio snapshot fails', async () => {
@@ -2502,7 +2505,7 @@ describe('PortfolioPage FX refresh', () => {
     // 默认仍按市值降序。
     expect(readSymbols()).toEqual(['BBB', 'CCC', 'AAA']);
 
-    const codeHeader = screen.getByRole('columnheader', { name: '代码' });
+    const codeHeader = screen.getByRole('columnheader', { name: '名称' });
     expect(codeHeader).toHaveAttribute('aria-sort', 'none');
 
     // 首次点击：降序。
@@ -2517,7 +2520,7 @@ describe('PortfolioPage FX refresh', () => {
 
     // 第三次点击：回到默认市值降序。
     fireEvent.click(within(codeHeader).getByRole('button'));
-    expect(screen.getByRole('columnheader', { name: '代码' })).toHaveAttribute('aria-sort', 'none');
+    expect(screen.getByRole('columnheader', { name: '名称' })).toHaveAttribute('aria-sort', 'none');
     expect(readSymbols()).toEqual(['BBB', 'CCC', 'AAA']);
 
     // 默认排序即「市值降序」，市值列一开始就是降序箭头。

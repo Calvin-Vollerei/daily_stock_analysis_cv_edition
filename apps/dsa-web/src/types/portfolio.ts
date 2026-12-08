@@ -31,6 +31,8 @@ export interface PortfolioAccountCreateRequest {
 
 export interface PortfolioPositionItem {
   symbol: string;
+  /** Human-readable instrument name; null when no trusted source resolved it. */
+  name?: string | null;
   market: string;
   currency: string;
   quantity: number;

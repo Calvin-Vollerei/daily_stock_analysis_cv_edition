@@ -41,6 +41,7 @@ from src.config import get_config
 from src.services.task_queue import get_task_queue
 from src.services.portfolio_ai_guide import GUIDE_FILENAME, resolve_ai_import_guide
 from src.services.portfolio_import_service import PortfolioImportService
+from src.services.portfolio_names import apply_lookthrough_names, attach_position_names
 from src.services.portfolio_risk_service import PortfolioRiskService
 from src.services.portfolio_sector_layer import (
     BYPASS_LOCAL,
@@ -72,6 +73,33 @@ def _internal_error(message: str, exc: Exception) -> HTTPException:
 
 def _conflict_error(*, error: str, message: str) -> HTTPException:
     return api_error(409, error, message)
+
+
+def _attach_snapshot_names(data: dict, *, refresh: bool) -> None:
+    """Attach a display ``name`` to every position, never failing the snapshot.
+
+    Missing names are expected (a symbol no source knows about), so this is a
+    best-effort enrichment: any error degrades to ``name=None`` for every row
+    and the response keeps its existing shape.
+    """
+    accounts = data.get("accounts") if isinstance(data, dict) else None
+    if not isinstance(accounts, list):
+        return
+    positions = [
+        position
+        for account in accounts
+        if isinstance(account, dict)
+        for position in (account.get("positions") or [])
+        if isinstance(position, dict)
+    ]
+    if not positions:
+        return
+    try:
+        attach_position_names(positions, refresh=refresh)
+    except Exception as exc:  # pragma: no cover - defensive, names must never break a snapshot
+        logger.warning("Portfolio position name resolution failed: %s", exc)
+        for position in positions:
+            position.setdefault("name", None)
 
 
 def _serialize_import_record(item: dict) -> PortfolioImportTradeItem:
@@ -443,6 +471,13 @@ def get_snapshot(
             "(use for an explicit user refresh)"
         ),
     ),
+    refresh_names: bool = Query(
+        False,
+        description=(
+            "Refresh the cached instrument names online before answering "
+            "(explicit user refresh; normal reads only use the local name cache)"
+        ),
+    ),
 ) -> PortfolioSnapshotResponse:
     service = PortfolioService()
     try:
@@ -453,6 +488,7 @@ def get_snapshot(
             include_realtime=include_realtime,
             force_refresh=force_refresh,
         )
+        _attach_snapshot_names(data, refresh=refresh_names)
         return PortfolioSnapshotResponse(**data)
     except ValueError as exc:
         raise _bad_request(exc)
@@ -750,6 +786,10 @@ def get_risk_report(
 )
 def get_lookthrough(
     account_id: Optional[int] = Query(None, description="Optional account id"),
+    refresh_names: bool = Query(
+        False,
+        description="Refresh the cached instrument names online before answering",
+    ),
 ) -> Response:
     """持仓穿透快照：优先取行业中间层，其次回退本地快照文件。
 
@@ -773,6 +813,11 @@ def get_lookthrough(
 
     if payload is None:
         raise api_error(404, "not_found", "Portfolio look-through data unavailable")
+
+    try:
+        payload = apply_lookthrough_names(payload, refresh=refresh_names)
+    except Exception as exc:  # pragma: no cover - defensive, names must not break the card
+        logger.warning("Look-through stock name resolution failed: %s", exc)
 
     try:
         content = json.dumps(payload, ensure_ascii=False, allow_nan=False)

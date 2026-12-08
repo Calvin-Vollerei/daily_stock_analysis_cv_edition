@@ -160,6 +160,13 @@ class PortfolioCorporateActionListResponse(BaseModel):
 
 class PortfolioPositionItem(BaseModel):
     symbol: str
+    name: Optional[str] = Field(
+        None,
+        description=(
+            "Human-readable instrument name; null when no trusted source could resolve it "
+            "(the client then shows the raw symbol)"
+        ),
+    )
     market: str
     currency: str
     quantity: float

@@ -111,6 +111,7 @@ type FlatPosition = PortfolioPositionItem & {
 
 type PositionSortKey =
   | 'accountName'
+  | 'name'
   | 'symbol'
   | 'quantity'
   | 'avgCost'
@@ -148,6 +149,10 @@ function getPositionSortValue(row: FlatPosition, key: PositionSortKey): string |
   switch (key) {
     case 'accountName':
       return row.accountName;
+    case 'name':
+      // Display name first, code as the fallback, so the column sorts by what
+      // the cell actually shows.
+      return row.name || row.symbol;
     case 'symbol':
       return row.symbol;
     case 'quantity':
@@ -1100,6 +1105,17 @@ const PortfolioPage: React.FC = () => {
     return rows;
   }, [snapshot]);
 
+  // 集中度饼图沿用风险接口的 symbol；有中文名时优先显示名字。
+  const positionNameBySymbol = useMemo(() => {
+    const names = new Map<string, string>();
+    for (const row of positionRows) {
+      if (row.name) {
+        names.set(row.symbol, row.name);
+      }
+    }
+    return names;
+  }, [positionRows]);
+
   const positionAccountOptions = useMemo(() => {
     const accountsById = new Map<number, string>();
     for (const account of snapshot?.accounts || []) {
@@ -1118,8 +1134,8 @@ const PortfolioPage: React.FC = () => {
       if (!keyword) {
         return true;
       }
-      // 持仓数据只有代码与账户名，没有独立的证券名称字段。
-      return `${row.symbol} ${row.accountName}`.toLowerCase().includes(keyword);
+      // Match both the readable name and the code so either one finds the row.
+      return `${row.name || ''} ${row.symbol} ${row.accountName}`.toLowerCase().includes(keyword);
     });
   }, [positionRows, positionSearch, positionAccountFilter]);
 
@@ -1157,7 +1173,7 @@ const PortfolioPage: React.FC = () => {
 
   const positionColumns: Array<{ key: PositionSortKey; label: string; className: string }> = [
     { key: 'accountName', label: text.account, className: 'text-left py-2 pr-2' },
-    { key: 'symbol', label: text.code, className: 'text-left py-2 pr-2' },
+    { key: 'name', label: text.name, className: 'text-left py-2 pr-2' },
     { key: 'quantity', label: text.quantity, className: 'text-right py-2 pr-2' },
     { key: 'avgCost', label: text.avgCost, className: 'text-right py-2 pr-2' },
     { key: 'lastPrice', label: text.lastPrice, className: 'text-right py-2 pr-2' },
@@ -1318,13 +1334,13 @@ const PortfolioPage: React.FC = () => {
     }
     return getValidTopPositionRows(risk)
       .map((item) => ({
-        name: item.symbol,
+        name: positionNameBySymbol.get(item.symbol) || item.symbol,
         value: Number(item.weightPct || 0),
       }))
       .filter((item) => item.value > 0)
       .sort((a, b) => b.value - a.value)
       .slice(0, 6);
-  }, [risk, riskAvailability.concentration]);
+  }, [risk, riskAvailability.concentration, positionNameBySymbol]);
 
   const concentrationPieData = sectorPieData.length > 0 ? sectorPieData : positionFallbackPieData;
   const concentrationMode = sectorPieData.length > 0 ? 'sector' : 'position';
@@ -2115,7 +2131,12 @@ const PortfolioPage: React.FC = () => {
                     return (
                     <tr key={rowKey} className="border-b border-white/5">
                       <td className="py-2 pr-2 text-secondary">{row.accountName}</td>
-                      <td className="py-2 pr-2 font-mono text-foreground">{row.symbol}</td>
+                      <td className="py-2 pr-2">
+                        <div className="text-foreground">{row.name || row.symbol}</div>
+                        {row.name ? (
+                          <div className="font-mono text-[11px] text-secondary">{row.symbol}</div>
+                        ) : null}
+                      </td>
                       <td className="py-2 pr-2 text-right">{row.quantity.toFixed(2)}</td>
                       <td className="py-2 pr-2 text-right">{row.avgCost.toFixed(4)}</td>
                       <td className="py-2 pr-2 text-right">
