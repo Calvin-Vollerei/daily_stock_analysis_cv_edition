@@ -19,7 +19,7 @@ const BUCKET_COLORS = {
 };
 
 /** 展示前 N 只股票，其余合并为「其他个股」。 */
-const TOP_N = 12;
+const TOP_N = 20;
 /** 用户点「不再显示」后写本地，下次进入持仓页不再请求该接口。 */
 const HIDDEN_STORAGE_KEY = 'dsa.portfolio.lookthroughHidden';
 

@@ -13,6 +13,24 @@ from data_provider.fundamental_adapter import (
 )
 
 
+def _patch_akshare_http_get(monkeypatch, handler):
+    """Point AkShare's HTTP boundary at ``handler``.
+
+    AkShare 1.19 的接口直接调 ``requests.get``；1.20 起所有请求统一经
+    ``akshare.utils.http.get``（内部转 ``requests.request``）。只替 ``requests.get``
+    在 1.20 上拦不到任何东西，调用记录会是空的，所以两个入口都接住，
+    让这些「HTTP 边界契约」测试在整个 pin 区间内都有效。
+    """
+    import requests
+
+    monkeypatch.setattr(requests, "get", handler)
+    try:
+        from akshare.utils import http as akshare_http
+    except Exception:  # pragma: no cover - akshare < 1.20 has no such module
+        return
+    monkeypatch.setattr(akshare_http, "get", handler)
+
+
 @pytest.mark.parametrize("code, market", [("600519", "sh"), ("000001", "sz"), ("bj920001", "bj")])
 def test_capital_flow_uses_market_and_latest_amount(monkeypatch, code, market):
     calls = []
@@ -135,7 +153,7 @@ def test_capital_flow_real_akshare_request_uses_shenzhen_security(monkeypatch):
             "2026-09-30,-20,0,0,0,0,-2,0,0,0,0,12,0,0,0",
         ]}})
 
-    monkeypatch.setattr(requests, "get", get)
+    _patch_akshare_http_get(monkeypatch, get)
     monkeypatch.setattr(ak, "stock_sector_fund_flow_rank", lambda: pd.DataFrame())
     result = AkshareFundamentalAdapter().get_capital_flow("000001")
     assert calls == ["0.000001"]
@@ -171,7 +189,7 @@ def test_capital_flow_real_akshare_missing_sector_amounts_reach_manager_and_agen
 
     # Keep both AkShare implementations and the adapter/manager execution real;
     # replace only their HTTP boundary and runtime configuration.
-    monkeypatch.setattr(requests, "get", get)
+    _patch_akshare_http_get(monkeypatch, get)
     sector_df = ak.stock_sector_fund_flow_rank()
     assert sector_df["今日主力净流入-净额"].isna().all()
     calls.clear()
@@ -300,7 +318,7 @@ def test_installed_akshare_receives_valid_parameters_at_http_boundary(monkeypatc
         calls.append((url, dict(kwargs.get("params", {}))))
         raise RuntimeError("offline transport boundary")
 
-    monkeypatch.setattr(requests, "get", stop_at_http)
+    _patch_akshare_http_get(monkeypatch, stop_at_http)
     for name in (
         "stock_financial_abstract", "stock_financial_analysis_indicator",
         "stock_fhps_detail_em", "stock_history_dividend_detail", "stock_dividend_cninfo",
