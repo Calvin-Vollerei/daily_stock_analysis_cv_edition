@@ -2178,7 +2178,14 @@ async function createWindow() {
   // 子框架加载完成后注入一段纯样式，让该面板随内容自然展开：只调整呈现，
   // 不改站点数据与交互，也仅对这一个站点生效。
   const MACRO_EMBED_HOST = 'wangwang-etf.com';
-  const MACRO_EMBED_STYLE = '#trendPanel{max-height:none !important;position:static !important;}';
+  // 同时撤掉站点里的「特别鸣谢 / 充电鸣谢 / 请喝奶茶 / 问问 AI 桃子 / 提问箱（给桃子递小纸条）」
+  // 「桃子冰粉」品牌行与页脚署名，以及对应的弹窗遮罩：只隐藏展示层，不改站点内容，
+  // 也不拦截任何数据请求。少量漏网文本由下面的 sweep 兜底隐藏。
+  const MACRO_EMBED_STYLE = [
+    '#trendPanel{max-height:none !important;position:static !important;}',
+    '.support-row,.tip-dialog,.tip-backdrop,.tip-button,.question-dialog,#questionBoxButton,',
+    '.ai-question-dialog,#aiQuestionButton,#siteBrand,.copyright-line>span:first-child{display:none !important;}',
+  ].join('');
   const relaxMacroEmbedFrame = (frame) => {
     if (!frame || typeof frame.executeJavaScript !== 'function') return;
     let host = '';
@@ -2189,6 +2196,23 @@ async function createWindow() {
     }
     if (host !== MACRO_EMBED_HOST) return;
     const script = `(() => {
+      const HIDE_WORDS = ['\u6843\u5b50', '\u5145\u7535\u9e23\u8c22', '\u559d\u5976\u8336']; // 桃子 / 充电鸣谢 / 喝奶茶
+      const sweep = () => {
+        const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+        let node;
+        while ((node = walker.nextNode())) {
+          const value = node.nodeValue || '';
+          if (!HIDE_WORDS.some((word) => value.indexOf(word) !== -1)) continue;
+          let el = node.parentElement;
+          if (!el || el === document.body || el === document.documentElement) continue;
+          while (el.parentElement && el.parentElement !== document.body && getComputedStyle(el).display === 'inline') {
+            el = el.parentElement;
+          }
+          if (el && el !== document.body && el !== document.documentElement) {
+            el.style.setProperty('display', 'none', 'important');
+          }
+        }
+      };
       const apply = () => {
         const root = document.head || document.documentElement;
         if (!root) return false;
@@ -2197,6 +2221,21 @@ async function createWindow() {
           style.id = 'dsa-macro-embed-fit';
           style.textContent = ${JSON.stringify(MACRO_EMBED_STYLE)};
           root.appendChild(style);
+        }
+        if (!window.__dsaMacroSweep) {
+          window.__dsaMacroSweep = true;
+          let timer = 0;
+          const run = () => { timer = 0; try { sweep(); } catch (e) {} };
+          const schedule = () => { if (!timer) timer = setTimeout(run, 150); };
+          const start = () => {
+            run();
+            try {
+              new MutationObserver(schedule).observe(document.body, { childList: true, subtree: true, characterData: true });
+            } catch (e) {}
+          };
+          if (document.body) start(); else document.addEventListener('DOMContentLoaded', start, { once: true });
+        } else {
+          sweep();
         }
         return true;
       };
@@ -2207,10 +2246,10 @@ async function createWindow() {
     frame
       .executeJavaScript(script, false)
       .then((result) => {
-        logStartup(`Macro embed layout fix: ${result} url=${frame.url}`);
+        logStartup(`Macro embed polish: ${result} url=${frame.url}`);
       })
       .catch((error) => {
-        logStartup(`Macro embed layout fix failed: ${String(error)}`);
+        logStartup(`Macro embed polish failed: ${String(error)}`);
       });
   };
   const relaxMacroEmbeds = () => {

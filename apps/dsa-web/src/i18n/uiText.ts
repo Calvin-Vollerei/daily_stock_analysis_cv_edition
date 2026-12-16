@@ -42,7 +42,7 @@ const zh = {
   'theme.theme': '主题',
 
   'macro.title': 'A股宏观 · 汇金证金持仓追踪',
-  'macro.description': '外部数据源：桃子冰粉.汇金证金及其关联公司持仓追踪。内容由该站点提供，本应用不做二次加工。',
+  'macro.description': '外部数据源：汇金证金及其关联公司持仓追踪（第三方站点）。内容由该站点提供，本应用不做二次加工。',
   'macro.reload': '刷新',
   'macro.openExternal': '在新窗口打开',
   'macro.loading': '正在加载外部页面…',
