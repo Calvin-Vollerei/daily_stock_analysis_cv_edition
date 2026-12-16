@@ -2172,6 +2172,60 @@ async function createWindow() {
     return { action: 'deny' };
   });
 
+  // A股宏观页用 iframe 内嵌第三方站点（默认 wangwang-etf.com）。站点右侧的趋势面板
+  // 被 max-height: calc(100vh - 28px) 封顶，面板里的「合计摘要」+ 日期控件已占去大半；
+  // 窗口偏小（默认 1200x800）时，下方「ETF / 合计」明细表会被挤到只剩一条缝。
+  // 子框架加载完成后注入一段纯样式，让该面板随内容自然展开：只调整呈现，
+  // 不改站点数据与交互，也仅对这一个站点生效。
+  const MACRO_EMBED_HOST = 'wangwang-etf.com';
+  const MACRO_EMBED_STYLE = '#trendPanel{max-height:none !important;position:static !important;}';
+  const relaxMacroEmbedFrame = (frame) => {
+    if (!frame || typeof frame.executeJavaScript !== 'function') return;
+    let host = '';
+    try {
+      host = new URL(frame.url).hostname.replace(/^www\./, '');
+    } catch {
+      return;
+    }
+    if (host !== MACRO_EMBED_HOST) return;
+    const script = `(() => {
+      const apply = () => {
+        const root = document.head || document.documentElement;
+        if (!root) return false;
+        if (!document.getElementById('dsa-macro-embed-fit')) {
+          const style = document.createElement('style');
+          style.id = 'dsa-macro-embed-fit';
+          style.textContent = ${JSON.stringify(MACRO_EMBED_STYLE)};
+          root.appendChild(style);
+        }
+        return true;
+      };
+      if (apply()) return 'applied';
+      document.addEventListener('DOMContentLoaded', apply, { once: true });
+      return 'pending';
+    })()`;
+    frame
+      .executeJavaScript(script, false)
+      .then((result) => {
+        logStartup(`Macro embed layout fix: ${result} url=${frame.url}`);
+      })
+      .catch((error) => {
+        logStartup(`Macro embed layout fix failed: ${String(error)}`);
+      });
+  };
+  const relaxMacroEmbeds = () => {
+    try {
+      const frames = (mainWindow && mainWindow.webContents.mainFrame && mainWindow.webContents.mainFrame.framesInSubtree) || [];
+      for (const frame of frames) {
+        relaxMacroEmbedFrame(frame);
+      }
+    } catch (error) {
+      logStartup(`Macro embed layout hook error: ${String(error)}`);
+    }
+  };
+  mainWindow.webContents.on('did-frame-finish-load', () => relaxMacroEmbeds());
+  mainWindow.webContents.on('did-finish-load', () => relaxMacroEmbeds());
+
   const dbPath = path.join(appDir, 'data', 'stock_analysis.db');
   const logDir = path.join(appDir, 'logs');
 
