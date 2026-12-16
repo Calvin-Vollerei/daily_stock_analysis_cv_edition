@@ -2182,9 +2182,24 @@ async function createWindow() {
   // 「桃子冰粉」品牌行与页脚署名，以及对应的弹窗遮罩：只隐藏展示层，不改站点内容，
   // 也不拦截任何数据请求。少量漏网文本由下面的 sweep 兜底隐藏。
   const MACRO_EMBED_STYLE = [
-    '#trendPanel{max-height:none !important;position:static !important;}',
-    '.support-row,.tip-dialog,.tip-backdrop,.tip-button,.question-dialog,#questionBoxButton,',
-    '.ai-question-dialog,#aiQuestionButton,#siteBrand,.copyright-line>span:first-child{display:none !important;}',
+    // 1) 右侧趋势面板：吸附在视口顶部、自身内部滚动；表格保持自然高度，不再被压扁，
+    //    滚动到底后滚轮会自然链回页面（只滚动左侧主列），右栏不会出现空白。
+    '#trendPanel{position:sticky !important;top:14px !important;align-self:start !important;max-height:calc(100vh - 28px) !important;overflow-y:auto !important;overflow-x:hidden !important;}',
+    '#trendPanel>*{flex:0 0 auto !important;}',
+    '#trendPanel .trend-table-wrap{flex:0 0 auto !important;max-height:none !important;min-height:0 !important;overflow-y:visible !important;overflow-x:auto !important;}',
+    // 2) 近一周/近一月/近三月摘要条：改为可换行的弹性布局，数值不再被卡片裁掉。
+    '.range-summary-strip{grid-template-columns:repeat(auto-fit,minmax(230px,1fr)) !important;}',
+    '.range-summary-item{display:flex !important;flex-wrap:wrap !important;align-items:baseline !important;gap:4px 12px !important;min-width:0 !important;overflow:hidden !important;}',
+    '.range-summary-title{flex:0 0 auto !important;}',
+    '.range-summary-metric{flex:1 1 auto !important;min-width:0 !important;}',
+    // 3) 股指期货（IF）四张卡：大数字随宽度缩放，单位不再换行溢出。
+    '.hs300-if-card{grid-template-columns:minmax(0,1fr) auto !important;overflow:hidden !important;}',
+    '.hs300-if-card strong{font-size:clamp(14px,1.3vw,22px) !important;white-space:nowrap !important;}',
+    '.hs300-if-card small{white-space:nowrap !important;}',
+    // 4) 清掉站点剩余的投票、反馈、功能投票、页面操作按钮，以及页面内的推广/署名元素。
+    '.interaction-polls,.quick-feedback,.global-page-controls,' +
+      '.support-row,.tip-dialog,.tip-backdrop,.tip-button,.question-dialog,#questionBoxButton,' +
+      '.ai-question-dialog,#aiQuestionButton,#siteBrand,.copyright-line>span:first-child{display:none !important;}',
   ].join('');
   const relaxMacroEmbedFrame = (frame) => {
     if (!frame || typeof frame.executeJavaScript !== 'function') return;
