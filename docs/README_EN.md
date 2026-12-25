@@ -1,3 +1,5 @@
+> This repository is the CV Edition fork of [ZhuLinsen/daily_stock_analysis](https://github.com/ZhuLinsen/daily_stock_analysis). Upstream code and documentation remain under the original MIT License, preserved in [LICENSE-UPSTREAM-MIT](../LICENSE-UPSTREAM-MIT); CV Edition additions and modifications are released under [MITNC-1.0](../LICENSE) (SPDX: `LicenseRef-MITNC-1.0`). See [NOTICE.md](../NOTICE.md).
+
 <div align="center">
 
 # AI Stock Analysis System
@@ -5,7 +7,7 @@
 [![GitHub stars](https://img.shields.io/github/stars/ZhuLinsen/daily_stock_analysis?style=social)](https://github.com/ZhuLinsen/daily_stock_analysis/stargazers)
 [![arXiv](https://img.shields.io/badge/arXiv-2608.26990-b31b1b.svg)](https://arxiv.org/abs/2608.26990)
 [![CI](https://github.com/ZhuLinsen/daily_stock_analysis/actions/workflows/ci.yml/badge.svg)](https://github.com/ZhuLinsen/daily_stock_analysis/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![GitHub Actions](https://img.shields.io/badge/GitHub%20Actions-Ready-2088FF?logo=github-actions&logoColor=white)](https://github.com/features/actions)
 [![Docker](https://img.shields.io/badge/Docker-Ready-2496ED?logo=docker&logoColor=white)](https://hub.docker.com/r/zhulinsen/daily_stock_analysis)
@@ -305,7 +307,10 @@ After configuring any available AI API key, the Web `/chat` page can use strateg
 
 ## 📄 License
 
-[MIT License](../LICENSE) © 2026 ZhuLinsen
+- **CV Edition fork modifications:** [MITNC-1.0](../LICENSE) (SPDX: `LicenseRef-MITNC-1.0`)
+- **Upstream portions:** [MIT License](../LICENSE-UPSTREAM-MIT) © 2026 ZhuLinsen
+
+See [NOTICE.md](../NOTICE.md) for scope and third-party components.
 
 If you use or build on this project, attribution with a link back to this repository is appreciated.
 

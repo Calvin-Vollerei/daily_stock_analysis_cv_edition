@@ -3,12 +3,12 @@
 # 📈 股票智能分析系统
 
 > **CV Edition** · 发行与维护：[Calvin Vollerei Studio](https://github.com/Calvin-Vollerei)
-> 本仓库是 [ZhuLinsen/daily_stock_analysis](https://github.com/ZhuLinsen/daily_stock_analysis) 的发行版 fork，遵循原项目 MIT 许可，原创版权归原作者所有。
+> 本仓库是 [ZhuLinsen/daily_stock_analysis](https://github.com/ZhuLinsen/daily_stock_analysis) 的发行版 fork。上游原创代码与文档仍按原项目 MIT 许可（原文见 [LICENSE-UPSTREAM-MIT](LICENSE-UPSTREAM-MIT)），版权归原作者所有；本 fork 的新增与修改按 [MITNC-1.0](LICENSE)（SPDX：`LicenseRef-MITNC-1.0`）发布，详见 [NOTICE.md](NOTICE.md)。
 
 [![GitHub stars](https://img.shields.io/github/stars/ZhuLinsen/daily_stock_analysis?style=social)](https://github.com/ZhuLinsen/daily_stock_analysis/stargazers)
 [![arXiv](https://img.shields.io/badge/arXiv-2608.26990-b31b1b.svg)](https://arxiv.org/abs/2608.26990)
 [![CI](https://github.com/ZhuLinsen/daily_stock_analysis/actions/workflows/ci.yml/badge.svg)](https://github.com/ZhuLinsen/daily_stock_analysis/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![GitHub Actions](https://img.shields.io/badge/GitHub%20Actions-Ready-2088FF?logo=github-actions&logoColor=white)](https://github.com/features/actions)
 [![Docker](https://img.shields.io/badge/Docker-Ready-2496ED?logo=docker&logoColor=white)](https://hub.docker.com/r/zhulinsen/daily_stock_analysis)
@@ -317,7 +317,10 @@ python main.py --webui-only
 
 ## 📄 License
 
-[MIT License](LICENSE) © 2026 ZhuLinsen
+- **CV Edition fork 新增与修改**：[MITNC-1.0](LICENSE)（SPDX：`LicenseRef-MITNC-1.0`）
+- **上游部分**：[MIT License](LICENSE-UPSTREAM-MIT) © 2026 ZhuLinsen
+
+许可证范围与第三方组件说明见 [NOTICE.md](NOTICE.md)。
 
 欢迎在二次开发或引用时注明本仓库来源，感谢支持项目持续维护。
 

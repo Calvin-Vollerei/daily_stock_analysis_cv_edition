@@ -7,7 +7,7 @@ authors:
     given-names: "Linsen"
 repository-code: "https://github.com/ZhuLinsen/daily_stock_analysis"
 url: "https://github.com/ZhuLinsen/daily_stock_analysis"
-license: MIT
+license: LicenseRef-MITNC-1.0
 preferred-citation:
   type: article
   authors:
